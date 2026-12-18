@@ -185,6 +185,9 @@
     $("#top-open-badge").textContent = st.summary ? st.summary.open : 0;
     $("#anno-storage-path").textContent = st.opened ? `批注目录：${st.annotation_dir}` : "未打开项目";
     $("#anno-storage-path").title = st.annotation_file || "";
+    $("#btn-annotation-dir").disabled = !st.opened;
+    $("#btn-annotation-dir").title = st.annotation_file || "请先打开文档或文件夹";
+    $("#btn-export-save-disk").title = st.annotation_dir || "";
 
     renderFileList();
     renderRecentProjects("#modal-recent-list", st.recent_projects || []);
@@ -322,6 +325,95 @@
     } catch (err) {
       showToast(`选择路径失败：${err.message}`, 3500);
     }
+  }
+
+  function bindStorageDialog() {
+    const dialog = $("#storage-dialog");
+    const input = $("#storage-input");
+    const message = $("#storage-message");
+    const apply = $("#storage-apply");
+    let useExisting = false;
+    let busy = false;
+
+    function resetPrompt() {
+      useExisting = false;
+      message.textContent = "";
+      apply.textContent = "保存位置";
+    }
+    function setBusy(value) {
+      busy = value;
+      dialog.querySelectorAll("button, input").forEach(el => el.disabled = value);
+    }
+
+    $("#btn-annotation-dir").addEventListener("click", () => {
+      if (!app.state.default_annotation_dir) {
+        showToast("请先重启 PaperReviewTool 服务，再刷新页面以使用保存位置功能。", 5000);
+        return;
+      }
+      resetPrompt();
+      $("#storage-current").textContent = app.state.annotation_file;
+      input.value = app.state.annotation_dir;
+      dialog.showModal();
+      input.select();
+    });
+    dialog.addEventListener("cancel", e => { if (busy) e.preventDefault(); });
+    $("#storage-close").onclick = $("#storage-cancel").onclick = () => dialog.close();
+    input.addEventListener("input", resetPrompt);
+    $("#storage-default").addEventListener("click", () => {
+      resetPrompt();
+      input.value = app.state.default_annotation_dir;
+      input.focus();
+    });
+    $("#storage-browse").addEventListener("click", async () => {
+      setBusy(true);
+      try {
+        const res = await api("/api/pick", {
+          method: "POST", body: JSON.stringify({ kind: "annotation" }),
+        });
+        if (res.path) {
+          resetPrompt();
+          input.value = res.path;
+        }
+      } catch {
+        resetPrompt();
+        message.textContent = "无法打开系统文件夹选择器，请直接输入完整路径。";
+      } finally {
+        setBusy(false);
+        input.focus();
+      }
+    });
+    $("#storage-form").addEventListener("submit", async e => {
+      e.preventDefault();
+      if (busy) return;
+      setBusy(true);
+      try {
+        const res = await api("/api/annotation-dir", {
+          method: "POST",
+          body: JSON.stringify({
+            source_path: app.state.source_path, path: input.value, use_existing: useExisting,
+          }),
+        });
+        if (res.existing_count !== undefined) {
+          useExisting = true;
+          message.textContent = `该位置已有本项目的 ${res.existing_count} 条批注。切换后将读取这份记录，当前目录的批注仍会保留，两份记录不会合并。`;
+          apply.textContent = "使用已有批注";
+          return;
+        }
+        app.state = res.state;
+        app.annotations = res.annotations;
+        app.activeAnnoId = null;
+        renderWorkspaceState();
+        applyAllHighlights();
+        renderAnnotationList();
+        dialog.close();
+        showToast("已保存当前项目的批注位置");
+      } catch (err) {
+        resetPrompt();
+        message.textContent = err.message;
+      } finally {
+        setBusy(false);
+      }
+    });
   }
 
   /* ---------- Document Rendering ---------- */
@@ -890,7 +982,7 @@
         app.state = res.state;
         app.activeAnnoId = res.annotation.id;
         window.getSelection()?.removeAllRanges();
-        showToast("批注已保存到 _annotations/ 目录");
+        showToast("批注已保存");
       }
 
       hideSelectionUI();
@@ -1134,6 +1226,7 @@
   /* ---------- Event Binding ---------- */
 
   function bindEvents() {
+    bindStorageDialog();
     // Sidebar toggles
     $("#btn-toggle-left").addEventListener("click", () => $("#left-sidebar").classList.toggle("collapsed"));
     $("#btn-toggle-right").addEventListener("click", () => $("#right-sidebar").classList.toggle("collapsed"));

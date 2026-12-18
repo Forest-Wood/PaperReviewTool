@@ -93,6 +93,12 @@
         <div class="anno-panel-title">
           <span>批注列表</span>
           <span id="anno-count-summary" class="anno-count-summary">0 待处理</span>
+          <button id="btn-annotation-dir" class="secondary-btn small" type="button" disabled>
+            <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linejoin="round" aria-hidden="true">
+              <path d="M3 19V5a2 2 0 0 1 2-2h5l3 3h6a2 2 0 0 1 2 2v2H6L3 19h16l3-9h-2"/>
+            </svg>
+            保存位置
+          </button>
         </div>
         <div class="anno-filter-row">
           <div class="segmented small">
@@ -168,6 +174,31 @@
     </div>
   </div>
 
+  <dialog id="storage-dialog" aria-labelledby="storage-title">
+    <form id="storage-form" class="modal-card">
+      <div class="modal-header">
+        <h3 id="storage-title">批注保存位置</h3>
+        <button class="icon-btn" type="button" id="storage-close" aria-label="关闭">✕</button>
+      </div>
+      <div class="modal-body">
+        <div class="modal-section-label">当前批注文件</div>
+        <div id="storage-current"></div>
+        <label class="modal-section-label" for="storage-input">保存文件夹</label>
+        <div class="path-input-row">
+          <input id="storage-input" required autofocus autocomplete="off" placeholder="输入文件夹的完整路径" />
+          <button id="storage-browse" class="secondary-btn" type="button">浏览…</button>
+        </div>
+        <p class="storage-note">仅对当前文件或项目生效。新目录会接收现有批注的副本，原件保留。此后批注和导出的清单都保存在所选目录。</p>
+        <p id="storage-message" role="alert"></p>
+        <div class="storage-actions">
+          <button id="storage-default" class="secondary-btn" type="button">恢复默认位置</button>
+          <button id="storage-cancel" class="secondary-btn" type="button">取消</button>
+          <button id="storage-apply" class="primary-btn" type="submit">保存位置</button>
+        </div>
+      </div>
+    </form>
+  </dialog>
+
   <!-- Modal: Export Checklist -->
   <div id="modal-export" class="modal-backdrop hidden">
     <div class="modal-card wide">
@@ -184,7 +215,7 @@
           </div>
           <div class="export-actions">
             <button id="btn-export-copy" class="secondary-btn small">复制内容</button>
-            <button id="btn-export-save-disk" class="secondary-btn small">保存到 _annotations/</button>
+            <button id="btn-export-save-disk" class="secondary-btn small">保存到批注目录</button>
             <button id="btn-export-download" class="primary-btn small">下载 .md</button>
           </div>
         </div>

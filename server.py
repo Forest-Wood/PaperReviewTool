@@ -15,6 +15,7 @@ import secrets
 import socket
 import subprocess
 import sys
+import tempfile
 import threading
 import urllib.parse
 import webbrowser
@@ -48,9 +49,13 @@ def now_iso() -> str:
 
 def atomic_write_json(path: Path, payload: Any) -> None:
     path.parent.mkdir(parents=True, exist_ok=True)
-    tmp = path.with_suffix(path.suffix + ".tmp")
-    tmp.write_text(json.dumps(payload, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
-    os.replace(tmp, path)
+    with tempfile.NamedTemporaryFile(dir=path.parent, delete=False) as f:
+        tmp = Path(f.name)
+    try:
+        tmp.write_text(json.dumps(payload, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+        os.replace(tmp, path)
+    finally:
+        tmp.unlink(missing_ok=True)
 
 
 class WorkspaceManager:
@@ -133,9 +138,10 @@ class WorkspaceManager:
             return self.get_state()
 
     def get_annotation_dir(self) -> Path:
-        if self.base_dir is None:
+        if self.base_dir is None or self.source_path is None:
             raise ValueError("当前尚未打开任何文档或目录")
-        return self.base_dir / ANNOTATIONS_DIR_NAME
+        saved = self.config.get("annotation_dirs", {}).get(os.path.normcase(self.source_path))
+        return Path(saved) if saved else self.base_dir / ANNOTATIONS_DIR_NAME
 
     def get_annotation_file(self) -> Path:
         if self.source_path is None or self.base_dir is None:
@@ -145,15 +151,18 @@ class WorkspaceManager:
             return anno_dir / f"{self.source_path.stem}.annotations.json"
         return anno_dir / "annotations.json"
 
-    def _read_annotations_doc(self) -> dict[str, Any]:
-        anno_file = self.get_annotation_file()
+    def _read_annotations_doc(self, path: Path | None = None) -> dict[str, Any]:
+        anno_file = path or self.get_annotation_file()
         if anno_file.exists():
             try:
                 data = json.loads(anno_file.read_text(encoding="utf-8"))
-                if isinstance(data, dict) and isinstance(data.get("annotations"), list):
-                    return data
-            except Exception:
-                pass
+            except ValueError as exc:
+                raise ValueError(f"无法解析批注文件，已保留原文件：{anno_file}") from exc
+            if not (isinstance(data, dict) and isinstance(data.get("annotations"), list)
+                    and all(isinstance(a, dict) and isinstance(a.get("file"), str)
+                            and isinstance(a.get("id"), str) for a in data["annotations"])):
+                raise ValueError(f"批注文件格式不正确，已保留原文件：{anno_file}")
+            return data
         return {
             "schema_version": 1,
             "source_path": str(self.source_path),
@@ -164,6 +173,52 @@ class WorkspaceManager:
         doc["source_path"] = str(self.source_path)
         doc["updated_at"] = now_iso()
         atomic_write_json(self.get_annotation_file(), doc)
+
+    def set_annotation_dir(self, raw_path: str, source: str, use_existing: bool = False) -> dict[str, Any]:
+        """Switch storage for this project only. Never replace an existing annotation file."""
+        with self.lock:
+            if not self.source_path or not self.base_dir or source != str(self.source_path):
+                raise ValueError("当前项目已改变，请刷新页面后重试")
+            folder = Path(raw_path.strip().strip('"').strip("'")).expanduser()
+            if not folder.is_absolute():
+                raise ValueError("请输入保存文件夹的完整路径")
+            folder = folder.resolve()
+            if folder.exists() and not folder.is_dir():
+                raise ValueError("请选择文件夹，不能选择文件")
+            current = self.get_annotation_file()
+            target = folder / current.name
+            if target == current:
+                return {"state": self.get_state(), "annotations": self.list_annotations()}
+
+            folder.mkdir(parents=True, exist_ok=True)
+            if target.exists():
+                doc = self._read_annotations_doc(target)
+                if not doc.get("source_path") or Path(doc["source_path"]) != self.source_path:
+                    raise ValueError(f"此目录的 {target.name} 属于其他项目或来源不明，请另选目录")
+                if not use_existing:
+                    return {"existing_count": len(doc["annotations"])}
+                # Subsequent saves require permission to create a temporary file here.
+                with tempfile.NamedTemporaryFile(dir=folder):
+                    pass
+            else:
+                if use_existing:
+                    raise ValueError("目标批注文件已变动，请重新选择")
+                doc = self._read_annotations_doc()
+                doc["source_path"] = source
+                with target.open("x", encoding="utf-8") as f:
+                    json.dump(doc, f, ensure_ascii=False, indent=2)
+                    f.write("\n")
+
+            locations = dict(self.config.get("annotation_dirs", {}))
+            key = os.path.normcase(self.source_path)
+            if folder == (self.base_dir / ANNOTATIONS_DIR_NAME).resolve():
+                locations.pop(key, None)
+            else:
+                locations[key] = str(folder)
+            updated = {**self.config, "annotation_dirs": locations}
+            atomic_write_json(CONFIG_FILE, updated)
+            self.config = updated
+            return {"state": self.get_state(), "annotations": doc["annotations"]}
 
     def get_state(self) -> dict[str, Any]:
         with self.lock:
@@ -207,6 +262,7 @@ class WorkspaceManager:
                 "base_dir": str(self.base_dir) if self.base_dir else None,
                 "annotation_dir": anno_dir_str,
                 "annotation_file": anno_file_str,
+                "default_annotation_dir": str(self.base_dir / ANNOTATIONS_DIR_NAME) if self.base_dir else None,
                 "summary": {
                     "open": open_total,
                     "resolved": resolved_total,
@@ -379,6 +435,11 @@ class WorkspaceManager:
             if save_to_disk:
                 out_file = self.get_annotation_dir() / "review_checklist.md"
                 out_file.parent.mkdir(parents=True, exist_ok=True)
+                if out_file.exists():
+                    with out_file.open(encoding="utf-8", errors="replace") as existing:
+                        header = [existing.readline().rstrip() for _ in range(3)]
+                    if header != lines[:3] or out_file.resolve() == self.source_path:
+                        raise ValueError("目录中已有其他同名文件，请更换批注目录或选择「下载 .md」")
                 out_file.write_text(md_text, encoding="utf-8")
                 saved_path = str(out_file)
 
@@ -401,14 +462,17 @@ def open_native_picker(kind: str = "dir", initial_dir: str | None = None) -> str
         "initdir = sys.argv[2] if len(sys.argv) > 2 and sys.argv[2] else None\n"
         "if kind == 'file':\n"
         "    path = filedialog.askopenfilename(title='选择 Markdown 文件', initialdir=initdir, filetypes=[('Markdown 文件', '*.md'), ('所有文件', '*.*')])\n"
+        "elif kind == 'annotation':\n"
+        "    path = filedialog.askdirectory(title='选择批注保存位置', initialdir=initdir)\n"
         "else:\n"
         "    path = filedialog.askdirectory(title='选择包含 Markdown 的文件夹', initialdir=initdir)\n"
         "print(path or '', end='')\n"
     )
     proc = subprocess.run(
-        [sys.executable, "-c", script, kind, initial_dir or ""],
+        [sys.executable, "-X", "utf8", "-c", script, kind, initial_dir or ""],
         capture_output=True,
-        text=True,
+        encoding="utf-8",
+        check=True,
         timeout=120,
     )
     selected = proc.stdout.strip()
@@ -514,8 +578,14 @@ def make_handler(manager: WorkspaceManager) -> type[BaseHTTPRequestHandler]:
                 elif path == "/api/pick":
                     kind = body.get("kind", "dir")
                     init_dir = str(manager.base_dir) if manager.base_dir else None
+                    if kind == "annotation" and manager.get_annotation_dir().is_dir():
+                        init_dir = str(manager.get_annotation_dir())
                     chosen = open_native_picker(kind=kind, initial_dir=init_dir)
                     self._send_json({"path": chosen})
+                elif path == "/api/annotation-dir":
+                    self._send_json(manager.set_annotation_dir(
+                        body.get("path", ""), body.get("source_path", ""), body.get("use_existing") is True
+                    ))
                 elif path == "/api/preferences":
                     prefs = manager.update_preferences(body)
                     self._send_json({"preferences": prefs})
