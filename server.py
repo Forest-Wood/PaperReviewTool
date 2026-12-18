@@ -379,7 +379,8 @@ class WorkspaceManager:
                 raise KeyError(f"未找到批注：{anno_id}")
             self._write_annotations_doc(doc)
 
-    def export_markdown(self, status_filter: str = "open", save_to_disk: bool = False) -> dict[str, Any]:
+    def export_markdown(self, status_filter: str = "open", save_to_disk: bool = False,
+                        quotes: dict[str, dict[str, str]] | None = None) -> dict[str, Any]:
         with self.lock:
             doc = self._read_annotations_doc()
             items = doc["annotations"]
@@ -423,7 +424,12 @@ class WorkspaceManager:
                             f"### {idx}. [{checkbox}] `{a.get('block_id')}` · {lang_badge} · {mode_text} · [{a.get('tag', '批注')}]"
                         )
                         if a.get("quote"):
-                            q = a["quote"].replace("\n", " ").strip()
+                            # Reconstructed legacy math is for this export only.
+                            quote = a["quote"]
+                            restored = (quotes or {}).get(a["id"])
+                            if restored and restored.get("original") == quote:
+                                quote = restored["quote"]
+                            q = quote.replace("\n", " ").strip()
                             lines.append(f"> 原文：{q}")
                         lines.append("")
                         lines.append(f"**批注意见**：{a.get('comment', '')}")
@@ -592,9 +598,10 @@ def make_handler(manager: WorkspaceManager) -> type[BaseHTTPRequestHandler]:
                 elif path == "/api/annotations":
                     item = manager.create_annotation(body)
                     self._send_json({"annotation": item, "state": manager.get_state()}, HTTPStatus.CREATED)
-                elif path == "/api/export/save":
-                    status_filter = body.get("status", "open")
-                    res = manager.export_markdown(status_filter=status_filter, save_to_disk=True)
+                elif path in ("/api/export", "/api/export/save"):
+                    res = manager.export_markdown(status_filter=body.get("status", "open"),
+                                                  save_to_disk=path == "/api/export/save",
+                                                  quotes=body.get("quotes"))
                     self._send_json(res)
                 else:
                     self._send_error_json("未知接口", HTTPStatus.NOT_FOUND)

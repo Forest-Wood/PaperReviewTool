@@ -678,6 +678,8 @@ mark.anno-mark.active {
   background: var(--mark-active-bg);
   box-shadow: 0 0 0 2px var(--mark-open-border);
 }
+mark.anno-mark.display-math { display: block; }
+mark.anno-mark mark.anno-mark { padding: 0; }
 
 /* Right Sidebar: Annotations */
 .anno-panel-header {
@@ -768,6 +770,7 @@ mark.anno-mark.active {
   color: #dc2626;
 }
 .anno-quote {
+  overflow-wrap: anywhere;
   font-size: 12px;
   color: var(--text-muted);
   background: var(--bg-surface);

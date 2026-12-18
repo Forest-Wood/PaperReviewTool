@@ -591,65 +591,109 @@
 
   /* ---------- TextQuoteSelector Anchoring & Highlighting ---------- */
 
-  function collectTextNodes(root) {
+  // KaTeX contains both a visual tree and hidden MathML. Index the original
+  // TeX once and treat the rendered expression as a single selectable unit.
+  function indexContent(root) {
     const nodes = [];
-    const walker = document.createTreeWalker(root, NodeFilter.SHOW_TEXT, {
-      acceptNode(node) {
-        if (!node.nodeValue) return NodeFilter.FILTER_REJECT;
-        const p = node.parentElement;
-        if (!p) return NodeFilter.FILTER_REJECT;
-        // Skip KaTeX internals so math layout is never altered
-        if (p.closest(".katex")) return NodeFilter.FILTER_REJECT;
-        return NodeFilter.FILTER_ACCEPT;
-      },
-    });
-    let current;
-    let offset = 0;
-    while ((current = walker.nextNode())) {
-      const len = current.nodeValue.length;
-      nodes.push({ node: current, start: offset, end: offset + len });
-      offset += len;
+    let fullText = "";
+    function visit(node) {
+      let text;
+      const math = node.nodeType === Node.ELEMENT_NODE &&
+        node.matches(".katex-display, .katex, .katex-error");
+      if (math) {
+        const tex = node.querySelector('annotation[encoding="application/x-tex"]')?.textContent
+          ?? node.textContent;
+        const delimiter = node.classList.contains("katex-display") ? "$$" : "$";
+        text = delimiter + tex + delimiter;
+      } else if (node.nodeType === Node.TEXT_NODE) {
+        text = node.data;
+      } else {
+        node.childNodes.forEach(visit);
+        return;
+      }
+      if (!text) return;
+      const start = fullText.length;
+      fullText += text;
+      nodes.push({ node, start, end: fullText.length, text, math });
     }
+    visit(root);
+    return { nodes, fullText };
+  }
+
+  function quoteAnchor(fullText, start, end) {
+    const raw = fullText.slice(start, end);
+    const quote = raw.trim();
+    if (!quote) return null;
+    start += raw.length - raw.trimStart().length;
+    end = start + quote.length;
     return {
-      nodes,
-      fullText: nodes.map((n) => n.node.nodeValue).join(""),
+      quote,
+      prefix: fullText.slice(Math.max(0, start - 32), start),
+      suffix: fullText.slice(end, end + 32),
+      start_offset: start,
+      end_offset: end,
     };
   }
 
-  function findQuoteOffset(fullText, anno) {
+  function selectionAnchor(root, range) {
+    const { nodes, fullText } = indexContent(root);
+    const selected = nodes.filter(item => range.intersectsNode(item.node));
+    if (!selected.length) return null;
+    const first = selected[0], last = selected[selected.length - 1];
+    const start = first.node === range.startContainer && !first.math
+      ? first.start + range.startOffset : first.start;
+    const end = last.node === range.endContainer && !last.math
+      ? last.start + range.endOffset : last.end;
+    return quoteAnchor(fullText, start, end);
+  }
+
+  // Older versions omitted math from text offsets, or saved only the visible
+  // glyphs with null offsets. Recover only when the original context agrees.
+  function legacyMathAnchor({ nodes, fullText }, anno) {
+    if (!nodes.some(n => n.math)) return null;
+    const { start_offset: start, end_offset: end, quote } = anno;
+    if (start == null && end == null) {
+      const hits = nodes.filter(n => n.math &&
+        (n.node.querySelector(".katex-html")?.textContent === quote ||
+         n.node.querySelector('annotation[encoding="application/x-tex"]')?.textContent === quote));
+      return hits.length === 1 ? quoteAnchor(fullText, hits[0].start, hits[0].end) : null;
+    }
+    if (!Number.isInteger(start) || end !== start + quote.length || fullText.includes(quote)) return null;
+    const plain = nodes.filter(n => !n.math).map(n => n.text).join("");
+    if (plain.slice(start, end) !== quote ||
+        !plain.slice(0, start).endsWith(anno.prefix || "") ||
+        !plain.slice(end).startsWith(anno.suffix || "")) return null;
+    let skipped = 0, before = 0;
+    for (const item of nodes) {
+      if (!item.math) continue;
+      const position = item.start - skipped;
+      if (position >= end) break;
+      skipped += item.text.length;
+      if (position <= start) before = skipped;
+    }
+    return skipped > before ? quoteAnchor(fullText, start + before, end + skipped) : null;
+  }
+
+  function findQuoteOffset({ fullText, nodes }, anno) {
     const quote = anno.quote || "";
     if (!quote) return -1;
-
-    // 1. Exact prefix + quote + suffix match
-    if (anno.prefix || anno.suffix) {
-      const pre = (anno.prefix || "").slice(-24);
-      const suf = (anno.suffix || "").slice(0, 24);
-      const composite = pre + quote + suf;
-      const idx = fullText.indexOf(composite);
-      if (idx !== -1) return idx + pre.length;
-
-      if (pre) {
-        const idxPre = fullText.indexOf(pre + quote);
-        if (idxPre !== -1) return idxPre + pre.length;
-      }
-      if (suf) {
-        const idxSuf = fullText.indexOf(quote + suf);
-        if (idxSuf !== -1) return idxSuf;
+    const formulas = nodes.filter(n => n.math);
+    const insideMath = pos => formulas.some(n => n.start < pos && pos < n.end);
+    const pre = (anno.prefix || "").slice(-24);
+    const suf = (anno.suffix || "").slice(0, 24);
+    const saved = anno.start_offset ?? 0;
+    let best = -1, score = -1;
+    for (let pos = fullText.indexOf(quote); pos !== -1; pos = fullText.indexOf(quote, pos + 1)) {
+      const end = pos + quote.length;
+      // A word in the prose must not match a substring of a TeX command.
+      if (insideMath(pos) || insideMath(end)) continue;
+      const context = Number(fullText.endsWith(pre, pos)) + Number(fullText.startsWith(suf, end));
+      if (context > score || (context === score && Math.abs(pos - saved) < Math.abs(best - saved))) {
+        best = pos;
+        score = context;
       }
     }
-
-    // 2. Nearest match to recorded start_offset
-    const positions = [];
-    let pos = fullText.indexOf(quote);
-    while (pos !== -1) {
-      positions.push(pos);
-      pos = fullText.indexOf(quote, pos + 1);
-    }
-    if (!positions.length) return -1;
-    if (typeof anno.start_offset === "number") {
-      positions.sort((a, b) => Math.abs(a - anno.start_offset) - Math.abs(b - anno.start_offset));
-    }
-    return positions[0];
+    return best;
   }
 
   function unwrapHighlights(container) {
@@ -663,25 +707,22 @@
   }
 
   function wrapRangeInContainer(container, startOffset, endOffset, anno) {
-    const { nodes } = collectTextNodes(container);
+    const { nodes } = indexContent(container);
     const affected = nodes.filter((n) => n.end > startOffset && n.start < endOffset);
     // Wrap from last node to first so node offsets remain valid
     for (let i = affected.length - 1; i >= 0; i--) {
       const item = affected[i];
-      const localStart = Math.max(0, startOffset - item.start);
-      const localEnd = Math.min(item.node.nodeValue.length, endOffset - item.start);
-      if (localEnd <= localStart) continue;
-
       let targetNode = item.node;
-      if (localEnd < targetNode.nodeValue.length) {
-        targetNode.splitText(localEnd);
-      }
-      if (localStart > 0) {
-        targetNode = targetNode.splitText(localStart);
+      if (!item.math) {
+        const localStart = Math.max(0, startOffset - item.start);
+        const localEnd = Math.min(item.text.length, endOffset - item.start);
+        if (localEnd < item.text.length) targetNode.splitText(localEnd);
+        if (localStart > 0) targetNode = targetNode.splitText(localStart);
       }
 
       const mark = document.createElement("mark");
       mark.className = `anno-mark${anno.status === "resolved" ? " resolved" : ""}${anno.id === app.activeAnnoId ? " active" : ""}`;
+      if (item.math && targetNode.classList.contains("katex-display")) mark.classList.add("display-math");
       mark.dataset.annoId = anno.id;
       mark.title = `[${anno.tag}] ${anno.comment}`;
       targetNode.parentNode.insertBefore(mark, targetNode);
@@ -723,27 +764,24 @@
         continue;
       }
 
-      const { fullText } = collectTextNodes(container);
+      const content = indexContent(container);
       const matched = [];
       for (const anno of list) {
-        const start = findQuoteOffset(fullText, anno);
+        const recovered = legacyMathAnchor(content, anno);
+        anno.recoveredQuote = recovered?.quote ?? null;
+        const start = recovered?.start_offset ?? findQuoteOffset(content, anno);
         if (start === -1) {
           app.orphanedIds.add(anno.id);
         } else {
-          matched.push({ anno, start, end: start + anno.quote.length });
+          matched.push({ anno, start, end: recovered?.end_offset ?? start + anno.quote.length });
         }
       }
 
-      // Apply in descending start order so earlier offsets stay intact
-      matched.sort((a, b) => b.start - a.start);
-      let lastAppliedStart = Infinity;
+      // Keep both annotations when a sentence contains an annotated formula.
+      // Wrap the shorter selection last so it remains clickable inside the longer one.
+      matched.sort((a, b) => (b.end - b.start) - (a.end - a.start));
       for (const m of matched) {
-        // Avoid nested wrapping if two annotations overlap
-        const safeEnd = Math.min(m.end, lastAppliedStart);
-        if (safeEnd > m.start) {
-          wrapRangeInContainer(container, m.start, safeEnd, m.anno);
-          lastAppliedStart = m.start;
-        }
+        wrapRangeInContainer(container, m.start, m.end, m.anno);
       }
     }
 
@@ -792,12 +830,6 @@
     }
 
     const range = sel.getRangeAt(0);
-    const quote = sel.toString();
-    if (!quote || !quote.trim()) {
-      $("#selection-fab").classList.add("hidden");
-      return;
-    }
-
     const startEl = range.startContainer.nodeType === 3 ? range.startContainer.parentElement : range.startContainer;
     const endEl = range.endContainer.nodeType === 3 ? range.endContainer.parentElement : range.endContainer;
     const startBody = startEl?.closest(".annotatable-body");
@@ -808,42 +840,18 @@
       return;
     }
 
-    // Compute offsets relative to startBody textContent (excluding .katex)
-    const { nodes, fullText } = collectTextNodes(startBody);
-    const startOffset = computeOffsetInNodes(nodes, range.startContainer, range.startOffset);
-    const endOffset = computeOffsetInNodes(nodes, range.endContainer, range.endOffset);
-
-    let finalQuote = quote.trim();
-    let finalStart = startOffset;
-    let finalEnd = endOffset;
-
-    if (startOffset !== -1 && endOffset > startOffset) {
-      const rawSlice = fullText.slice(startOffset, endOffset);
-      const leadTrim = rawSlice.length - rawSlice.trimStart().length;
-      const trailTrim = rawSlice.length - rawSlice.trimEnd().length;
-      finalStart = startOffset + leadTrim;
-      finalEnd = endOffset - trailTrim;
-      finalQuote = fullText.slice(finalStart, finalEnd);
-    }
-
-    if (!finalQuote) {
+    const anchor = selectionAnchor(startBody, range);
+    if (!anchor) {
       $("#selection-fab").classList.add("hidden");
       return;
     }
-
-    const prefix = finalStart > 0 ? fullText.slice(Math.max(0, finalStart - 32), finalStart) : "";
-    const suffix = finalEnd > 0 ? fullText.slice(finalEnd, Math.min(fullText.length, finalEnd + 32)) : "";
 
     app.pendingSelection = {
       file: app.currentFile,
       block_id: startBody.dataset.blockId,
       lang: startBody.dataset.lang || "text",
       anchor_mode: "selection",
-      quote: finalQuote,
-      prefix,
-      suffix,
-      start_offset: finalStart >= 0 ? finalStart : null,
-      end_offset: finalEnd >= 0 ? finalEnd : null,
+      ...anchor,
     };
 
     const rect = range.getBoundingClientRect();
@@ -854,25 +862,6 @@
     const top = Math.max(60, rect.top - 40);
     fab.style.left = `${left}px`;
     fab.style.top = `${top}px`;
-  }
-
-  function computeOffsetInNodes(nodes, container, localOffset) {
-    if (container.nodeType === 3) {
-      const hit = nodes.find((n) => n.node === container);
-      return hit ? hit.start + localOffset : -1;
-    }
-    // Element container: find first text node at or after childNodes[localOffset]
-    const child = container.childNodes[localOffset];
-    if (child) {
-      for (const n of nodes) {
-        if (child === n.node || child.contains(n.node)) return n.start;
-      }
-    }
-    // Fallback: end of last text node inside container
-    for (let i = nodes.length - 1; i >= 0; i--) {
-      if (container.contains(nodes[i].node)) return nodes[i].end;
-    }
-    return -1;
   }
 
   function hideSelectionUI() {
@@ -938,7 +927,7 @@
     $("#composer-anchor-meta").textContent = `${anno.block_id} · ${anno.lang}`;
     const qEl = $("#composer-quote");
     if (anno.quote) {
-      qEl.textContent = anno.quote;
+      qEl.textContent = anno.recoveredQuote || anno.quote;
       qEl.classList.remove("hidden");
     } else {
       qEl.classList.add("hidden");
@@ -1050,7 +1039,7 @@
                 ${isOrphan ? '<span class="anno-orphan-badge" title="原句可能已修改，但批注已完整保留">原文已变动</span>' : ""}
               </div>
             </div>
-            ${a.quote ? `<div class="anno-quote">${escapeHtml(a.quote)}</div>` : ""}
+            ${a.quote ? `<div class="anno-quote">${escapeHtml(a.recoveredQuote || a.quote)}</div>` : ""}
             <div class="anno-comment">${escapeHtml(a.comment)}</div>
             <div class="anno-card-footer">
               <span>${escapeHtml((a.updated_at || "").replace("T", " ").slice(5, 16))}</span>
@@ -1207,12 +1196,51 @@
 
   /* ---------- Export Modal ---------- */
 
+  async function exportQuotes() {
+    // Folder exports can include documents that haven't been opened this session.
+    const docs = new Map();
+    const quotes = {};
+    for (const anno of app.annotations) {
+      if (anno.anchor_mode !== "selection" || !anno.quote) continue;
+      if (anno.recoveredQuote === undefined && !anno.quote.includes("$")) {
+        if (!docs.has(anno.file)) {
+          const doc = await api(`/api/document?file=${encodeURIComponent(anno.file)}`).catch(() => null);
+          docs.set(anno.file, new Map(doc?.blocks.map(b => [b.block_id, b])));
+        }
+        const block = docs.get(anno.file).get(anno.block_id);
+        const md = block?.md ?? (anno.lang === "zh" ? block?.zh_md : block?.en_md);
+        if (md?.includes("$")) {
+          const template = document.createElement("template");
+          template.innerHTML = renderMarkdownWithMath(md);
+          anno.recoveredQuote = legacyMathAnchor(indexContent(template.content), anno)?.quote ?? null;
+        }
+      }
+      if (anno.recoveredQuote) quotes[anno.id] = { original: anno.quote, quote: anno.recoveredQuote };
+    }
+    return quotes;
+  }
+
+  async function requestExport(save) {
+    const status = app.exportStatus;
+    const quotes = await exportQuotes();
+    if (!save && !Object.keys(quotes).length) return api(`/api/export?status=${status}`);
+    return api(save ? "/api/export/save" : "/api/export", {
+      method: "POST", body: JSON.stringify({ status, quotes }),
+    });
+  }
+
   async function refreshExportPreview() {
+    const status = app.exportStatus;
+    const actions = $$("#modal-export .export-actions button");
+    actions.forEach(button => button.disabled = true);
+    $("#export-preview").value = "";
     try {
-      const data = await api(`/api/export?status=${encodeURIComponent(app.exportStatus)}`);
+      const data = await requestExport(false);
+      if (status !== app.exportStatus) return;
       $("#export-preview").value = data.markdown || "";
+      actions.forEach(button => button.disabled = false);
     } catch (err) {
-      showToast(`导出预览失败：${err.message}`, 3500);
+      showToast(err.message === "未知接口" ? "请重启阅读器服务后再导出含旧公式批注的清单" : `导出预览失败：${err.message}`, 4500);
     }
   }
 
@@ -1362,18 +1390,22 @@
       }
     });
     $("#btn-export-save-disk").addEventListener("click", async () => {
+      if (!$("#export-preview").value) return;
       try {
-        const res = await api("/api/export/save", {
-          method: "POST",
-          body: JSON.stringify({ status: app.exportStatus }),
-        });
+        const res = await requestExport(true);
         showToast(`已保存：${res.saved_path}`, 3200);
       } catch (err) {
         showToast(`保存失败：${err.message}`, 3500);
       }
     });
     $("#btn-export-download").addEventListener("click", () => {
-      window.location.href = `/api/export?status=${encodeURIComponent(app.exportStatus)}&download=1`;
+      const markdown = $("#export-preview").value;
+      if (!markdown) return;
+      const link = document.createElement("a");
+      link.href = URL.createObjectURL(new Blob([markdown], { type: "text/markdown;charset=utf-8" }));
+      link.download = "review_checklist.md";
+      link.click();
+      setTimeout(() => URL.revokeObjectURL(link.href), 1000);
     });
 
     // Close modals
