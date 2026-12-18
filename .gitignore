@@ -1,0 +1,18 @@
+# Local preferences and reading history
+/config.json
+/config.json.tmp
+/backups/
+
+# Annotations and exported checklists
+_annotations/
+*.annotations.json
+review_checklist.md
+
+# Python and editor files
+__pycache__/
+*.py[cod]
+.venv/
+.vscode/
+.idea/
+.DS_Store
+Thumbs.db

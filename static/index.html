@@ -1,0 +1,203 @@
+<!DOCTYPE html>
+<html lang="zh-CN" data-theme="paper">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>PaperReviewTool — 离线文章阅读与批注</title>
+  <link rel="stylesheet" href="/static/vendor/katex.min.css" />
+  <link rel="stylesheet" href="/static/style.css" />
+</head>
+<body>
+  <!-- Top Toolbar -->
+  <header class="topbar">
+    <div class="topbar-left">
+      <button id="btn-toggle-left" class="icon-btn" title="折叠/展开左侧目录">☰</button>
+      <div class="brand">
+        <span class="brand-mark">✎</span>
+        <span class="brand-title">PaperReview</span>
+      </div>
+      <button id="btn-open-project" class="project-pill" title="切换或打开 Markdown 文件/文件夹">
+        <span class="project-pill-icon">📂</span>
+        <span id="project-name-label">打开文档或文件夹…</span>
+        <span class="caret">▾</span>
+      </button>
+    </div>
+
+    <div class="topbar-center">
+      <div id="bilingual-controls" class="segmented hidden" title="双语显示模式">
+        <button data-biview="both" class="active">中英对照</button>
+        <button data-biview="en">仅英文</button>
+        <button data-biview="zh">仅中文</button>
+      </div>
+      <div class="search-box">
+        <input id="search-input" type="search" placeholder="搜索当前文档/项目…" autocomplete="off" />
+        <div id="search-results" class="search-dropdown hidden"></div>
+      </div>
+    </div>
+
+    <div class="topbar-right">
+      <div class="font-controls" title="调节正文字号">
+        <button id="btn-font-dec" class="icon-btn" title="缩小字号">A-</button>
+        <button id="btn-font-inc" class="icon-btn" title="增大字号">A+</button>
+      </div>
+      <button id="btn-width" class="icon-btn" title="切换阅读宽度">⇔</button>
+      <button id="btn-theme" class="icon-btn" title="切换主题（纸色 / 浅色 / 深色）">◐</button>
+      <button id="btn-export" class="primary-btn" title="导出批注修改清单">导出清单</button>
+      <button id="btn-toggle-right" class="icon-btn" title="折叠/展开右侧批注栏">
+        💬 <span id="top-open-badge" class="mini-badge">0</span>
+      </button>
+    </div>
+  </header>
+
+  <!-- Main Three-Pane Workspace -->
+  <div class="workspace">
+    <!-- Left Sidebar: Files & Outline -->
+    <aside id="left-sidebar" class="sidebar left-sidebar">
+      <div class="sidebar-tabs">
+        <button class="sidebar-tab active" data-ltab="files">文档列表</button>
+        <button class="sidebar-tab" data-ltab="outline">本章大纲</button>
+      </div>
+      <div id="left-files-pane" class="sidebar-body">
+        <div id="file-list" class="file-list"></div>
+      </div>
+      <div id="left-outline-pane" class="sidebar-body hidden">
+        <div id="outline-list" class="outline-list"></div>
+      </div>
+      <div class="sidebar-footer">
+        <div id="anno-storage-path" class="storage-hint" title="批注保存位置">未打开项目</div>
+      </div>
+    </aside>
+
+    <!-- Center Reading Canvas -->
+    <main id="reader-scroll" class="reader-pane">
+      <div id="reader-container" class="reader-container width-medium">
+        <div id="empty-state" class="empty-state">
+          <div class="empty-icon">📖</div>
+          <h2>离线 Markdown 阅读与划词批注</h2>
+          <p>支持 Markdown 文件夹、单篇 <code>.md</code> 文章及中英对照阅读版。<br />批注保存在文档所在目录或所选文件夹的 <code>_annotations/</code> 中，原文保持不变。</p>
+          <div class="empty-actions">
+            <button id="btn-empty-pick-dir" class="primary-btn">选择文件夹</button>
+            <button id="btn-empty-pick-file" class="secondary-btn">选择单个 MD 文件</button>
+            <button id="btn-empty-open-modal" class="secondary-btn">输入路径 / 最近打开</button>
+          </div>
+          <div id="empty-recent-list" class="empty-recent"></div>
+        </div>
+
+        <article id="doc-article" class="doc-article hidden"></article>
+      </div>
+    </main>
+
+    <!-- Right Sidebar: Annotations Panel -->
+    <aside id="right-sidebar" class="sidebar right-sidebar">
+      <div class="anno-panel-header">
+        <div class="anno-panel-title">
+          <span>批注列表</span>
+          <span id="anno-count-summary" class="anno-count-summary">0 待处理</span>
+        </div>
+        <div class="anno-filter-row">
+          <div class="segmented small">
+            <button data-scope="current" class="active">本章</button>
+            <button data-scope="all">全部</button>
+          </div>
+          <select id="filter-status" class="mini-select" title="按状态筛选">
+            <option value="open">待处理</option>
+            <option value="all">全部状态</option>
+            <option value="resolved">已解决</option>
+          </select>
+          <select id="filter-tag" class="mini-select" title="按标签筛选">
+            <option value="all">全部标签</option>
+            <option value="润色">润色</option>
+            <option value="逻辑">逻辑</option>
+            <option value="核对引用">核对引用</option>
+            <option value="术语">术语</option>
+            <option value="删减">删减</option>
+            <option value="补充">补充</option>
+            <option value="其他">其他</option>
+          </select>
+        </div>
+      </div>
+      <div id="anno-list" class="sidebar-body anno-list"></div>
+    </aside>
+  </div>
+
+  <!-- Floating Selection Trigger Button -->
+  <button id="selection-fab" class="selection-fab hidden" type="button">✎ 添加批注</button>
+
+  <!-- Floating Annotation Composer -->
+  <div id="composer-popover" class="composer-popover hidden" role="dialog" aria-label="添加或编辑批注">
+    <div class="composer-header">
+      <span id="composer-title">添加划词批注</span>
+      <span id="composer-anchor-meta" class="composer-meta"></span>
+    </div>
+    <div id="composer-quote" class="composer-quote hidden"></div>
+    <div class="tag-pills" id="composer-tags">
+      <button type="button" class="tag-pill active" data-tag="润色">润色</button>
+      <button type="button" class="tag-pill" data-tag="逻辑">逻辑</button>
+      <button type="button" class="tag-pill" data-tag="核对引用">核对引用</button>
+      <button type="button" class="tag-pill" data-tag="术语">术语</button>
+      <button type="button" class="tag-pill" data-tag="补充">补充</button>
+      <button type="button" class="tag-pill" data-tag="删减">删减</button>
+      <button type="button" class="tag-pill" data-tag="其他">其他</button>
+    </div>
+    <textarea id="composer-textarea" rows="4" placeholder="输入批注或修改建议…（Ctrl+Enter 保存，Esc 取消）"></textarea>
+    <div class="composer-actions">
+      <button id="btn-composer-cancel" type="button" class="secondary-btn small">取消</button>
+      <button id="btn-composer-save" type="button" class="primary-btn small">保存批注</button>
+    </div>
+  </div>
+
+  <!-- Modal: Open Project / Recent -->
+  <div id="modal-open" class="modal-backdrop hidden">
+    <div class="modal-card">
+      <div class="modal-header">
+        <h3>打开 Markdown 文档或文件夹</h3>
+        <button class="icon-btn modal-close" data-close="modal-open">✕</button>
+      </div>
+      <div class="modal-body">
+        <div class="path-input-row">
+          <input id="input-open-path" type="text" placeholder="粘贴本地文件夹路径或 .md 文件路径…" />
+          <button id="btn-open-path-go" class="primary-btn">打开</button>
+        </div>
+        <div class="picker-row">
+          <button id="btn-modal-pick-dir" class="secondary-btn">📁 选择文件夹</button>
+          <button id="btn-modal-pick-file" class="secondary-btn">📄 选择单个 .md 文件</button>
+        </div>
+        <div class="modal-section-label">最近打开</div>
+        <div id="modal-recent-list" class="recent-list"></div>
+      </div>
+    </div>
+  </div>
+
+  <!-- Modal: Export Checklist -->
+  <div id="modal-export" class="modal-backdrop hidden">
+    <div class="modal-card wide">
+      <div class="modal-header">
+        <h3>导出批注修改清单（Markdown）</h3>
+        <button class="icon-btn modal-close" data-close="modal-export">✕</button>
+      </div>
+      <div class="modal-body">
+        <div class="export-toolbar">
+          <div class="segmented small" id="export-status-group">
+            <button data-estatus="open" class="active">仅待处理</button>
+            <button data-estatus="all">全部批注</button>
+            <button data-estatus="resolved">仅已解决</button>
+          </div>
+          <div class="export-actions">
+            <button id="btn-export-copy" class="secondary-btn small">复制内容</button>
+            <button id="btn-export-save-disk" class="secondary-btn small">保存到 _annotations/</button>
+            <button id="btn-export-download" class="primary-btn small">下载 .md</button>
+          </div>
+        </div>
+        <textarea id="export-preview" class="export-preview" readonly></textarea>
+      </div>
+    </div>
+  </div>
+
+  <!-- Toast Notification -->
+  <div id="toast" class="toast hidden"></div>
+
+  <script src="/static/vendor/marked.min.js"></script>
+  <script src="/static/vendor/katex.min.js"></script>
+  <script src="/static/app.js"></script>
+</body>
+</html>

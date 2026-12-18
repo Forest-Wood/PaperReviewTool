@@ -1,0 +1,1309 @@
+/* PaperReviewTool — Frontend Reading, Highlighting & Annotation Controller */
+(() => {
+  "use strict";
+
+  const THEMES = ["paper", "light", "dark"];
+  const WIDTHS = ["narrow", "medium", "wide"];
+
+  const app = {
+    state: null,
+    currentFile: null,
+    currentDoc: null,
+    annotations: [],
+    orphanedIds: new Set(),
+    activeAnnoId: null,
+    filterScope: "current", // current | all
+    filterStatus: "open",   // open | all | resolved
+    filterTag: "all",
+    exportStatus: "open",
+    pendingSelection: null, // {file, block_id, lang, anchor_mode, quote, prefix, suffix, start_offset, end_offset}
+    editingAnnoId: null,
+    selectedTag: "润色",
+    prefs: {
+      theme: "paper",
+      font_size: 16,
+      bilingual_view: "both",
+      content_width: "medium",
+    },
+  };
+
+  const $ = (sel) => document.querySelector(sel);
+  const $$ = (sel) => Array.from(document.querySelectorAll(sel));
+
+  /* ---------- Utilities ---------- */
+
+  let toastTimer = null;
+  function showToast(msg, duration = 2400) {
+    const el = $("#toast");
+    el.textContent = msg;
+    el.classList.remove("hidden");
+    clearTimeout(toastTimer);
+    toastTimer = setTimeout(() => el.classList.add("hidden"), duration);
+  }
+
+  async function api(url, options = {}) {
+    const opts = {
+      headers: { "Content-Type": "application/json" },
+      ...options,
+    };
+    const res = await fetch(url, opts);
+    const data = await res.json().catch(() => ({}));
+    if (!res.ok) {
+      throw new Error(data.error || `请求失败 (${res.status})`);
+    }
+    return data;
+  }
+
+  function escapeHtml(str) {
+    return String(str)
+      .replace(/&/g, "&amp;")
+      .replace(/</g, "&lt;")
+      .replace(/>/g, "&gt;")
+      .replace(/"/g, "&quot;");
+  }
+
+  /* ---------- Markdown + KaTeX Offline Rendering ---------- */
+
+  function renderMarkdownWithMath(mdText) {
+    if (!mdText) return "";
+    const placeholders = [];
+    const makeToken = (html) => {
+      const idx = placeholders.length;
+      placeholders.push(html);
+      return `@@MATH_TOKEN_${idx}@@`;
+    };
+
+    // 1. Protect fenced code blocks so $ inside code isn't treated as math
+    let work = mdText.replace(/```[\s\S]*?```/g, (m) => makeToken(marked.parse(m)));
+
+    // 2. Protect inline code spans `...`
+    work = work.replace(/`[^`\n]+`/g, (m) => makeToken(`<code>${escapeHtml(m.slice(1, -1))}</code>`));
+
+    // 3. Protect escaped literal dollar \$
+    work = work.replace(/\\\$/g, () => makeToken("$"));
+
+    // 4. Display math $$ ... $$
+    work = work.replace(/\$\$([\s\S]+?)\$\$/g, (_, tex) => {
+      try {
+        return makeToken(katex.renderToString(tex.trim(), { displayMode: true, throwOnError: false }));
+      } catch {
+        return makeToken(`<code>$$${escapeHtml(tex)}$$</code>`);
+      }
+    });
+
+    // 5. Inline math $ ... $
+    work = work.replace(/\$([^\n$]+?)\$/g, (_, tex) => {
+      try {
+        return makeToken(katex.renderToString(tex.trim(), { displayMode: false, throwOnError: false }));
+      } catch {
+        return makeToken(`<code>$${escapeHtml(tex)}$</code>`);
+      }
+    });
+
+    // 6. Parse Markdown
+    let html = marked.parse(work, { gfm: true, breaks: false });
+
+    // 7. Wrap tables for clean horizontal scrolling
+    html = html.replace(/<table>/g, '<div class="table-wrap"><table>').replace(/<\/table>/g, "</table></div>");
+
+    // 8. Restore placeholders
+    html = html.replace(/@@MATH_TOKEN_(\d+)@@/g, (_, idx) => placeholders[Number(idx)] || "");
+    return html;
+  }
+
+  /* ---------- Preferences ---------- */
+
+  function applyPreferences() {
+    document.documentElement.setAttribute("data-theme", app.prefs.theme || "paper");
+    document.documentElement.style.setProperty("--reader-font-size", `${app.prefs.font_size || 16}px`);
+    const rc = $("#reader-container");
+    rc.classList.remove("width-narrow", "width-medium", "width-wide");
+    rc.classList.add(`width-${app.prefs.content_width || "medium"}`);
+
+    $$("#bilingual-controls button").forEach((btn) => {
+      btn.classList.toggle("active", btn.dataset.biview === (app.prefs.bilingual_view || "both"));
+    });
+    updateBilingualVisibility();
+  }
+
+  async function savePreferences(partial) {
+    app.prefs = { ...app.prefs, ...partial };
+    applyPreferences();
+    try {
+      await api("/api/preferences", {
+        method: "POST",
+        body: JSON.stringify(partial),
+      });
+    } catch {
+      // Non-fatal
+    }
+  }
+
+  function updateBilingualVisibility() {
+    const view = app.prefs.bilingual_view || "both";
+    $$(".lang-pane[data-lang='en']").forEach((el) => el.classList.toggle("hidden", view === "zh"));
+    $$(".lang-pane[data-lang='zh']").forEach((el) => el.classList.toggle("hidden", view === "en"));
+  }
+
+  /* ---------- State & Workspace Loading ---------- */
+
+  async function loadInitialState() {
+    try {
+      const state = await api("/api/state");
+      app.state = state;
+      if (state.preferences) {
+        app.prefs = { ...app.prefs, ...state.preferences };
+      }
+      applyPreferences();
+      renderWorkspaceState();
+
+      if (state.opened && state.files.length > 0) {
+        await loadAllAnnotations();
+        const first = pickInitialFile(state.files);
+        await openDocument(first);
+      } else {
+        renderEmptyRecent(state.recent_projects || []);
+      }
+    } catch (err) {
+      showToast(`加载状态失败：${err.message}`, 3500);
+    }
+  }
+
+  function pickInitialFile(files) {
+    if (app.currentFile && files.some((f) => f.file === app.currentFile)) {
+      return app.currentFile;
+    }
+    const nonReadme = files.find((f) => f.name.toLowerCase() !== "readme.md");
+    return (nonReadme || files[0]).file;
+  }
+
+  function renderWorkspaceState() {
+    const st = app.state;
+    if (!st) return;
+
+    $("#project-name-label").textContent = st.opened ? st.project_name : "打开文档或文件夹…";
+    $("#top-open-badge").textContent = st.summary ? st.summary.open : 0;
+    $("#anno-storage-path").textContent = st.opened ? `批注目录：${st.annotation_dir}` : "未打开项目";
+    $("#anno-storage-path").title = st.annotation_file || "";
+
+    renderFileList();
+    renderRecentProjects("#modal-recent-list", st.recent_projects || []);
+    renderEmptyRecent(st.recent_projects || []);
+
+    $("#empty-state").classList.toggle("hidden", Boolean(st.opened));
+    $("#doc-article").classList.toggle("hidden", !st.opened);
+  }
+
+  function renderFileList() {
+    const container = $("#file-list");
+    const files = app.state?.files || [];
+    if (!files.length) {
+      container.innerHTML = '<div class="anno-empty">暂无 Markdown 文件</div>';
+      return;
+    }
+    container.innerHTML = files
+      .map((f) => {
+        const active = f.file === app.currentFile ? "active" : "";
+        const modeLabel = f.mode === "bilingual" ? "双语" : "MD";
+        const badge = f.open_count > 0 ? `<span class="file-badge" title="待处理批注">${f.open_count}</span>` : "";
+        return `
+          <div class="file-item ${active}" data-file="${escapeHtml(f.file)}">
+            <div class="file-item-info">
+              <div class="file-item-title">${escapeHtml(f.title)}</div>
+              <div class="file-item-sub">
+                <span class="mode-tag">${modeLabel}</span>
+                <span>${escapeHtml(f.file)}</span>
+              </div>
+            </div>
+            ${badge}
+          </div>
+        `;
+      })
+      .join("");
+
+    $$("#file-list .file-item").forEach((el) => {
+      el.addEventListener("click", () => openDocument(el.dataset.file));
+    });
+  }
+
+  function renderOutline() {
+    const container = $("#outline-list");
+    const outline = app.currentDoc?.outline || [];
+    if (!outline.length) {
+      container.innerHTML = '<div class="anno-empty">本章暂无标题大纲</div>';
+      return;
+    }
+    container.innerHTML = outline
+      .map(
+        (h) => `
+        <div class="outline-item level-${Math.min(3, Math.max(1, h.level || 2))}" data-block-id="${escapeHtml(h.block_id)}">
+          ${escapeHtml(h.title)}
+        </div>
+      `
+      )
+      .join("");
+
+    $$("#outline-list .outline-item").forEach((el) => {
+      el.addEventListener("click", () => scrollToBlock(el.dataset.blockId));
+    });
+  }
+
+  function renderRecentProjects(selector, recents) {
+    const el = $(selector);
+    if (!el) return;
+    if (!recents.length) {
+      el.innerHTML = '<div class="anno-empty" style="padding:12px;">暂无历史记录</div>';
+      return;
+    }
+    el.innerHTML = recents
+      .map(
+        (r) => `
+        <div class="recent-item" data-path="${escapeHtml(r.path)}">
+          <div>
+            <div class="recent-name">${r.kind === "file" ? "📄" : "📁"} ${escapeHtml(r.name)}</div>
+            <div class="recent-path">${escapeHtml(r.path)}</div>
+          </div>
+        </div>
+      `
+      )
+      .join("");
+
+    el.querySelectorAll(".recent-item").forEach((item) => {
+      item.addEventListener("click", () => {
+        closeModal("modal-open");
+        openProjectPath(item.dataset.path);
+      });
+    });
+  }
+
+  function renderEmptyRecent(recents) {
+    const el = $("#empty-recent-list");
+    if (!el) return;
+    if (!recents.length) {
+      el.innerHTML = "";
+      return;
+    }
+    el.innerHTML = '<div class="modal-section-label">最近打开的文档</div><div id="empty-recent-items"></div>';
+    renderRecentProjects("#empty-recent-items", recents.slice(0, 5));
+  }
+
+  async function openProjectPath(pathStr) {
+    if (!pathStr || !pathStr.trim()) return;
+    try {
+      const state = await api("/api/open", {
+        method: "POST",
+        body: JSON.stringify({ path: pathStr }),
+      });
+      app.state = state;
+      app.currentFile = null;
+      app.currentDoc = null;
+      await loadAllAnnotations();
+      renderWorkspaceState();
+      if (state.files.length > 0) {
+        await openDocument(pickInitialFile(state.files));
+      }
+      showToast(`已打开：${state.project_name}`);
+    } catch (err) {
+      showToast(`打开失败：${err.message}`, 3600);
+    }
+  }
+
+  async function pickAndOpen(kind) {
+    try {
+      showToast(kind === "file" ? "请在弹出的系统窗口中选择 .md 文件…" : "请在弹出的系统窗口中选择文件夹…", 2000);
+      const res = await api("/api/pick", {
+        method: "POST",
+        body: JSON.stringify({ kind }),
+      });
+      if (res.path) {
+        closeModal("modal-open");
+        await openProjectPath(res.path);
+      }
+    } catch (err) {
+      showToast(`选择路径失败：${err.message}`, 3500);
+    }
+  }
+
+  /* ---------- Document Rendering ---------- */
+
+  async function openDocument(relFile, targetBlockId = null) {
+    try {
+      hideSelectionUI();
+      const doc = await api(`/api/document?file=${encodeURIComponent(relFile)}`);
+      app.currentFile = relFile;
+      app.currentDoc = doc;
+
+      $("#bilingual-controls").classList.toggle("hidden", doc.mode !== "bilingual");
+      renderFileList();
+      renderOutline();
+      renderDocumentContent(doc);
+      applyAllHighlights();
+      renderAnnotationList();
+
+      if (targetBlockId) {
+        setTimeout(() => scrollToBlock(targetBlockId), 60);
+      } else {
+        $("#reader-scroll").scrollTop = 0;
+      }
+    } catch (err) {
+      showToast(`加载文档失败：${err.message}`, 3500);
+    }
+  }
+
+  function renderDocumentContent(doc) {
+    const article = $("#doc-article");
+    const study = doc.mode === "generic" && doc.blocks.some(
+      (block) => block.md?.split("\n").some((line) => line.trim() === "<!-- paper-review: study -->")
+    );
+    article.classList.toggle("study-sheet", study);
+    const headerHtml = `
+      <div class="doc-header">
+        <h1>${escapeHtml(doc.title)}</h1>
+        ${doc.subtitle ? `<div class="doc-subtitle">${escapeHtml(doc.subtitle)}</div>` : ""}
+        ${doc.intro ? `<div class="doc-intro">${escapeHtml(doc.intro)}</div>` : ""}
+      </div>
+    `;
+
+    let bodyHtml = "";
+    if (doc.mode === "bilingual") {
+      bodyHtml = doc.blocks
+        .map((blk) => {
+          const headingHtml =
+            blk.heading && blk.index > 1
+              ? `<h2 class="block-section-heading">${escapeHtml(blk.heading)}</h2>`
+              : "";
+          const enHtml = renderMarkdownWithMath(blk.en_md);
+          const zhHtml = renderMarkdownWithMath(blk.zh_md);
+          const latexHtml = blk.raw_latex
+            ? `<details class="latex-details">
+                 <summary>查看原始 LaTeX</summary>
+                 <pre>${escapeHtml(blk.raw_latex)}</pre>
+               </details>`
+            : "";
+
+          return `
+            ${headingHtml}
+            <section class="bilingual-card" data-block-wrapper="${escapeHtml(blk.block_id)}">
+              <div class="block-meta-bar">
+                <span class="block-id-chip">${escapeHtml(blk.block_id)}</span>
+                <div class="block-actions">
+                  <span class="block-anno-slot" data-anno-slot="${escapeHtml(blk.block_id)}"></span>
+                  <button type="button" class="block-action-btn" data-block-annotate="${escapeHtml(blk.block_id)}" data-block-lang="both">
+                    + 批注本段
+                  </button>
+                </div>
+              </div>
+              <div class="lang-pane" data-lang="en">
+                <div class="lang-label">English · ${String(blk.index).padStart(2, "0")}</div>
+                <div class="annotatable-body" data-block-id="${escapeHtml(blk.block_id)}" data-lang="en">${enHtml}</div>
+              </div>
+              ${
+                blk.zh_md
+                  ? `<div class="lang-pane" data-lang="zh">
+                       <div class="lang-label">中文</div>
+                       <div class="annotatable-body" data-block-id="${escapeHtml(blk.block_id)}" data-lang="zh">${zhHtml}</div>
+                     </div>`
+                  : ""
+              }
+              ${latexHtml}
+            </section>
+          `;
+        })
+        .join("");
+    } else {
+      bodyHtml = doc.blocks
+        .map((blk) => {
+          const rendered = renderMarkdownWithMath(blk.md);
+          return `
+            <section class="generic-block" data-block-wrapper="${escapeHtml(blk.block_id)}">
+              <div class="generic-hover-bar">
+                <span class="block-anno-slot" data-anno-slot="${escapeHtml(blk.block_id)}"></span>
+                <button type="button" class="block-action-btn" data-block-annotate="${escapeHtml(blk.block_id)}" data-block-lang="text">
+                  + 批注
+                </button>
+              </div>
+              <div class="annotatable-body" data-block-id="${escapeHtml(blk.block_id)}" data-lang="text">${rendered}</div>
+            </section>
+          `;
+        })
+        .join("");
+    }
+
+    // The Markdown H1 stays annotatable in study mode.
+    article.innerHTML = (study && doc.blocks[0]?.heading_level === 1 ? "" : headerHtml) + bodyHtml;
+    updateBilingualVisibility();
+
+    if (study) {
+      const anchors = new Map();
+      for (const h of doc.outline) {
+        const base = h.title.trim().toLowerCase().replace(/\s/g, " ")
+          .replace(/[^\p{L}\p{N}_ -]/gu, "").replace(/ /g, "-");
+        if (!base) continue;
+        let slug = base, suffix = 0;
+        while (anchors.has(slug)) slug = base + "-" + (++suffix);
+        anchors.set(slug, h.block_id);
+      }
+      article.querySelectorAll('.annotatable-body a[href^="#"]').forEach((link) => {
+        let slug;
+        try { slug = decodeURIComponent(link.getAttribute("href").slice(1)); }
+        catch { return; }
+        if (!anchors.has(slug)) return;
+        link.addEventListener("click", (event) => {
+          event.preventDefault();
+          scrollToBlock(anchors.get(slug));
+        });
+      });
+      article.querySelectorAll(".annotatable-body blockquote").forEach((quote) => {
+        const label = quote.querySelector("p:first-child > strong:first-child")?.textContent;
+        if (label === "原文定位") quote.classList.add("study-source");
+        if (label === "提示" || label === "补充") quote.classList.add("study-note");
+      });
+    }
+
+    // Wire internal markdown links between chapters
+    article.querySelectorAll(".annotatable-body a").forEach((a) => {
+      const href = a.getAttribute("href") || "";
+      if (href.endsWith(".md") && !href.startsWith("http")) {
+        a.addEventListener("click", (e) => {
+          e.preventDefault();
+          const target = app.state.files.find((f) => f.file === href || f.name === href);
+          if (target) openDocument(target.file);
+        });
+      }
+    });
+
+    // Wire block-level annotate buttons
+    article.querySelectorAll("[data-block-annotate]").forEach((btn) => {
+      btn.addEventListener("click", (e) => {
+        e.stopPropagation();
+        const blockId = btn.dataset.blockAnnotate;
+        const lang = btn.dataset.blockLang || "text";
+        const rect = btn.getBoundingClientRect();
+        openComposerForNew(
+          {
+            file: app.currentFile,
+            block_id: blockId,
+            lang,
+            anchor_mode: "block",
+            quote: "",
+            prefix: "",
+            suffix: "",
+            start_offset: null,
+            end_offset: null,
+          },
+          rect
+        );
+      });
+    });
+  }
+
+  /* ---------- TextQuoteSelector Anchoring & Highlighting ---------- */
+
+  function collectTextNodes(root) {
+    const nodes = [];
+    const walker = document.createTreeWalker(root, NodeFilter.SHOW_TEXT, {
+      acceptNode(node) {
+        if (!node.nodeValue) return NodeFilter.FILTER_REJECT;
+        const p = node.parentElement;
+        if (!p) return NodeFilter.FILTER_REJECT;
+        // Skip KaTeX internals so math layout is never altered
+        if (p.closest(".katex")) return NodeFilter.FILTER_REJECT;
+        return NodeFilter.FILTER_ACCEPT;
+      },
+    });
+    let current;
+    let offset = 0;
+    while ((current = walker.nextNode())) {
+      const len = current.nodeValue.length;
+      nodes.push({ node: current, start: offset, end: offset + len });
+      offset += len;
+    }
+    return {
+      nodes,
+      fullText: nodes.map((n) => n.node.nodeValue).join(""),
+    };
+  }
+
+  function findQuoteOffset(fullText, anno) {
+    const quote = anno.quote || "";
+    if (!quote) return -1;
+
+    // 1. Exact prefix + quote + suffix match
+    if (anno.prefix || anno.suffix) {
+      const pre = (anno.prefix || "").slice(-24);
+      const suf = (anno.suffix || "").slice(0, 24);
+      const composite = pre + quote + suf;
+      const idx = fullText.indexOf(composite);
+      if (idx !== -1) return idx + pre.length;
+
+      if (pre) {
+        const idxPre = fullText.indexOf(pre + quote);
+        if (idxPre !== -1) return idxPre + pre.length;
+      }
+      if (suf) {
+        const idxSuf = fullText.indexOf(quote + suf);
+        if (idxSuf !== -1) return idxSuf;
+      }
+    }
+
+    // 2. Nearest match to recorded start_offset
+    const positions = [];
+    let pos = fullText.indexOf(quote);
+    while (pos !== -1) {
+      positions.push(pos);
+      pos = fullText.indexOf(quote, pos + 1);
+    }
+    if (!positions.length) return -1;
+    if (typeof anno.start_offset === "number") {
+      positions.sort((a, b) => Math.abs(a - anno.start_offset) - Math.abs(b - anno.start_offset));
+    }
+    return positions[0];
+  }
+
+  function unwrapHighlights(container) {
+    const marks = Array.from(container.querySelectorAll("mark.anno-mark"));
+    marks.forEach((mark) => {
+      const parent = mark.parentNode;
+      while (mark.firstChild) parent.insertBefore(mark.firstChild, mark);
+      parent.removeChild(mark);
+    });
+    container.normalize();
+  }
+
+  function wrapRangeInContainer(container, startOffset, endOffset, anno) {
+    const { nodes } = collectTextNodes(container);
+    const affected = nodes.filter((n) => n.end > startOffset && n.start < endOffset);
+    // Wrap from last node to first so node offsets remain valid
+    for (let i = affected.length - 1; i >= 0; i--) {
+      const item = affected[i];
+      const localStart = Math.max(0, startOffset - item.start);
+      const localEnd = Math.min(item.node.nodeValue.length, endOffset - item.start);
+      if (localEnd <= localStart) continue;
+
+      let targetNode = item.node;
+      if (localEnd < targetNode.nodeValue.length) {
+        targetNode.splitText(localEnd);
+      }
+      if (localStart > 0) {
+        targetNode = targetNode.splitText(localStart);
+      }
+
+      const mark = document.createElement("mark");
+      mark.className = `anno-mark${anno.status === "resolved" ? " resolved" : ""}${anno.id === app.activeAnnoId ? " active" : ""}`;
+      mark.dataset.annoId = anno.id;
+      mark.title = `[${anno.tag}] ${anno.comment}`;
+      targetNode.parentNode.insertBefore(mark, targetNode);
+      mark.appendChild(targetNode);
+    }
+  }
+
+  function applyAllHighlights() {
+    app.orphanedIds.clear();
+    if (!app.currentFile) return;
+
+    // Clear existing marks and block counts
+    $$(".annotatable-body").forEach((c) => unwrapHighlights(c));
+    $$(".block-anno-slot").forEach((s) => (s.innerHTML = ""));
+    $$(".generic-block").forEach((b) => b.classList.remove("has-annos"));
+
+    const fileAnnos = app.annotations.filter((a) => a.file === app.currentFile);
+    const countsByBlock = new Map();
+
+    // Group selection annotations by container (block_id + lang)
+    const byContainer = new Map();
+    for (const anno of fileAnnos) {
+      countsByBlock.set(anno.block_id, (countsByBlock.get(anno.block_id) || 0) + 1);
+      if (anno.anchor_mode === "selection" && anno.quote) {
+        const key = `${anno.block_id}__${anno.lang}`;
+        if (!byContainer.has(key)) byContainer.set(key, []);
+        byContainer.get(key).push(anno);
+      }
+    }
+
+    // Apply highlights per container
+    for (const [key, list] of byContainer.entries()) {
+      const [blockId, lang] = key.split("__");
+      const container = document.querySelector(
+        `.annotatable-body[data-block-id="${CSS.escape(blockId)}"][data-lang="${CSS.escape(lang)}"]`
+      );
+      if (!container) {
+        list.forEach((a) => app.orphanedIds.add(a.id));
+        continue;
+      }
+
+      const { fullText } = collectTextNodes(container);
+      const matched = [];
+      for (const anno of list) {
+        const start = findQuoteOffset(fullText, anno);
+        if (start === -1) {
+          app.orphanedIds.add(anno.id);
+        } else {
+          matched.push({ anno, start, end: start + anno.quote.length });
+        }
+      }
+
+      // Apply in descending start order so earlier offsets stay intact
+      matched.sort((a, b) => b.start - a.start);
+      let lastAppliedStart = Infinity;
+      for (const m of matched) {
+        // Avoid nested wrapping if two annotations overlap
+        const safeEnd = Math.min(m.end, lastAppliedStart);
+        if (safeEnd > m.start) {
+          wrapRangeInContainer(container, m.start, safeEnd, m.anno);
+          lastAppliedStart = m.start;
+        }
+      }
+    }
+
+    // Bind click on highlights
+    $$("mark.anno-mark").forEach((mark) => {
+      mark.addEventListener("click", (e) => {
+        e.stopPropagation();
+        focusAnnotation(mark.dataset.annoId, false);
+      });
+    });
+
+    // Render per-block annotation pill badges
+    for (const [blockId, count] of countsByBlock.entries()) {
+      const slot = document.querySelector(`[data-anno-slot="${CSS.escape(blockId)}"]`);
+      if (slot) {
+        slot.innerHTML = `<span class="block-anno-pill" title="查看本段批注">💬 ${count}</span>`;
+        slot.querySelector(".block-anno-pill").addEventListener("click", () => {
+          const first = fileAnnos.find((a) => a.block_id === blockId);
+          if (first) focusAnnotation(first.id, false);
+        });
+      }
+      const wrapper = document.querySelector(`[data-block-wrapper="${CSS.escape(blockId)}"]`);
+      if (wrapper && wrapper.classList.contains("generic-block")) {
+        wrapper.classList.add("has-annos");
+      }
+    }
+  }
+
+  /* ---------- Selection Capture ---------- */
+
+  function handleSelectionMouseUp(e) {
+    // Ignore selections inside popover, modals, or sidebars
+    if (
+      e.target.closest("#composer-popover") ||
+      e.target.closest("#selection-fab") ||
+      e.target.closest(".modal-backdrop") ||
+      e.target.closest(".sidebar")
+    ) {
+      return;
+    }
+
+    const sel = window.getSelection();
+    if (!sel || sel.isCollapsed || !sel.rangeCount) {
+      $("#selection-fab").classList.add("hidden");
+      return;
+    }
+
+    const range = sel.getRangeAt(0);
+    const quote = sel.toString();
+    if (!quote || !quote.trim()) {
+      $("#selection-fab").classList.add("hidden");
+      return;
+    }
+
+    const startEl = range.startContainer.nodeType === 3 ? range.startContainer.parentElement : range.startContainer;
+    const endEl = range.endContainer.nodeType === 3 ? range.endContainer.parentElement : range.endContainer;
+    const startBody = startEl?.closest(".annotatable-body");
+    const endBody = endEl?.closest(".annotatable-body");
+
+    if (!startBody || startBody !== endBody) {
+      $("#selection-fab").classList.add("hidden");
+      return;
+    }
+
+    // Compute offsets relative to startBody textContent (excluding .katex)
+    const { nodes, fullText } = collectTextNodes(startBody);
+    const startOffset = computeOffsetInNodes(nodes, range.startContainer, range.startOffset);
+    const endOffset = computeOffsetInNodes(nodes, range.endContainer, range.endOffset);
+
+    let finalQuote = quote.trim();
+    let finalStart = startOffset;
+    let finalEnd = endOffset;
+
+    if (startOffset !== -1 && endOffset > startOffset) {
+      const rawSlice = fullText.slice(startOffset, endOffset);
+      const leadTrim = rawSlice.length - rawSlice.trimStart().length;
+      const trailTrim = rawSlice.length - rawSlice.trimEnd().length;
+      finalStart = startOffset + leadTrim;
+      finalEnd = endOffset - trailTrim;
+      finalQuote = fullText.slice(finalStart, finalEnd);
+    }
+
+    if (!finalQuote) {
+      $("#selection-fab").classList.add("hidden");
+      return;
+    }
+
+    const prefix = finalStart > 0 ? fullText.slice(Math.max(0, finalStart - 32), finalStart) : "";
+    const suffix = finalEnd > 0 ? fullText.slice(finalEnd, Math.min(fullText.length, finalEnd + 32)) : "";
+
+    app.pendingSelection = {
+      file: app.currentFile,
+      block_id: startBody.dataset.blockId,
+      lang: startBody.dataset.lang || "text",
+      anchor_mode: "selection",
+      quote: finalQuote,
+      prefix,
+      suffix,
+      start_offset: finalStart >= 0 ? finalStart : null,
+      end_offset: finalEnd >= 0 ? finalEnd : null,
+    };
+
+    const rect = range.getBoundingClientRect();
+    const fab = $("#selection-fab");
+    fab.classList.remove("hidden");
+    const fabW = fab.offsetWidth || 100;
+    const left = Math.min(window.innerWidth - fabW - 12, Math.max(12, rect.left + rect.width / 2 - fabW / 2));
+    const top = Math.max(60, rect.top - 40);
+    fab.style.left = `${left}px`;
+    fab.style.top = `${top}px`;
+  }
+
+  function computeOffsetInNodes(nodes, container, localOffset) {
+    if (container.nodeType === 3) {
+      const hit = nodes.find((n) => n.node === container);
+      return hit ? hit.start + localOffset : -1;
+    }
+    // Element container: find first text node at or after childNodes[localOffset]
+    const child = container.childNodes[localOffset];
+    if (child) {
+      for (const n of nodes) {
+        if (child === n.node || child.contains(n.node)) return n.start;
+      }
+    }
+    // Fallback: end of last text node inside container
+    for (let i = nodes.length - 1; i >= 0; i--) {
+      if (container.contains(nodes[i].node)) return nodes[i].end;
+    }
+    return -1;
+  }
+
+  function hideSelectionUI() {
+    $("#selection-fab").classList.add("hidden");
+    $("#composer-popover").classList.add("hidden");
+    app.pendingSelection = null;
+    app.editingAnnoId = null;
+  }
+
+  /* ---------- Composer Popover ---------- */
+
+  function setComposerTag(tag) {
+    app.selectedTag = tag || "润色";
+    $$("#composer-tags .tag-pill").forEach((p) => {
+      p.classList.toggle("active", p.dataset.tag === app.selectedTag);
+    });
+  }
+
+  function positionPopover(anchorRect) {
+    const pop = $("#composer-popover");
+    pop.classList.remove("hidden");
+    const w = pop.offsetWidth || 370;
+    const h = pop.offsetHeight || 280;
+    let left = anchorRect ? anchorRect.left : window.innerWidth / 2 - w / 2;
+    let top = anchorRect ? anchorRect.bottom + 10 : window.innerHeight / 2 - h / 2;
+    if (left + w > window.innerWidth - 16) left = window.innerWidth - w - 16;
+    if (left < 16) left = 16;
+    if (top + h > window.innerHeight - 16) {
+      top = anchorRect ? Math.max(60, anchorRect.top - h - 10) : Math.max(60, window.innerHeight - h - 16);
+    }
+    pop.style.left = `${left}px`;
+    pop.style.top = `${top}px`;
+  }
+
+  function openComposerForNew(anchorData, anchorRect) {
+    $("#selection-fab").classList.add("hidden");
+    app.editingAnnoId = null;
+    app.pendingSelection = anchorData;
+
+    $("#composer-title").textContent = anchorData.anchor_mode === "block" ? "添加整段批注" : "添加划词批注";
+    $("#composer-anchor-meta").textContent = `${anchorData.block_id} · ${anchorData.lang}`;
+
+    const qEl = $("#composer-quote");
+    if (anchorData.quote) {
+      qEl.textContent = anchorData.quote;
+      qEl.classList.remove("hidden");
+    } else {
+      qEl.classList.add("hidden");
+    }
+
+    setComposerTag("润色");
+    $("#composer-textarea").value = "";
+    positionPopover(anchorRect);
+    $("#composer-textarea").focus();
+  }
+
+  function openComposerForEdit(anno, anchorRect) {
+    $("#selection-fab").classList.add("hidden");
+    app.editingAnnoId = anno.id;
+    app.pendingSelection = null;
+
+    $("#composer-title").textContent = "编辑批注";
+    $("#composer-anchor-meta").textContent = `${anno.block_id} · ${anno.lang}`;
+    const qEl = $("#composer-quote");
+    if (anno.quote) {
+      qEl.textContent = anno.quote;
+      qEl.classList.remove("hidden");
+    } else {
+      qEl.classList.add("hidden");
+    }
+
+    setComposerTag(anno.tag || "润色");
+    $("#composer-textarea").value = anno.comment || "";
+    positionPopover(anchorRect);
+    $("#composer-textarea").focus();
+  }
+
+  async function saveComposer() {
+    const comment = $("#composer-textarea").value.trim();
+    if (!comment) {
+      showToast("请输入批注内容");
+      $("#composer-textarea").focus();
+      return;
+    }
+
+    try {
+      if (app.editingAnnoId) {
+        const res = await api(`/api/annotations/${encodeURIComponent(app.editingAnnoId)}`, {
+          method: "PUT",
+          body: JSON.stringify({ comment, tag: app.selectedTag }),
+        });
+        const idx = app.annotations.findIndex((a) => a.id === app.editingAnnoId);
+        if (idx !== -1) app.annotations[idx] = res.annotation;
+        app.state = res.state;
+        app.activeAnnoId = res.annotation.id;
+        showToast("批注已更新");
+      } else if (app.pendingSelection) {
+        const res = await api("/api/annotations", {
+          method: "POST",
+          body: JSON.stringify({
+            ...app.pendingSelection,
+            comment,
+            tag: app.selectedTag,
+          }),
+        });
+        app.annotations.push(res.annotation);
+        app.state = res.state;
+        app.activeAnnoId = res.annotation.id;
+        window.getSelection()?.removeAllRanges();
+        showToast("批注已保存到 _annotations/ 目录");
+      }
+
+      hideSelectionUI();
+      renderWorkspaceState();
+      applyAllHighlights();
+      renderAnnotationList();
+    } catch (err) {
+      showToast(`保存失败：${err.message}`, 3500);
+    }
+  }
+
+  /* ---------- Annotations CRUD & Sidebar ---------- */
+
+  async function loadAllAnnotations() {
+    const data = await api("/api/annotations");
+    app.annotations = data.annotations || [];
+  }
+
+  function renderAnnotationList() {
+    const container = $("#anno-list");
+    let list = app.annotations.slice();
+
+    if (app.filterScope === "current" && app.currentFile) {
+      list = list.filter((a) => a.file === app.currentFile);
+    }
+    if (app.filterStatus !== "all") {
+      list = list.filter((a) => a.status === app.filterStatus);
+    }
+    if (app.filterTag !== "all") {
+      list = list.filter((a) => a.tag === app.filterTag);
+    }
+
+    // Sort by file order, then block_id, then created_at
+    const fileOrder = new Map((app.state?.files || []).map((f, i) => [f.file, i]));
+    list.sort((a, b) => {
+      const fa = fileOrder.get(a.file) ?? 999;
+      const fb = fileOrder.get(b.file) ?? 999;
+      if (fa !== fb) return fa - fb;
+      if (a.block_id !== b.block_id) return a.block_id.localeCompare(b.block_id);
+      return (a.created_at || "").localeCompare(b.created_at || "");
+    });
+
+    const openTotal = app.annotations.filter((a) => a.status !== "resolved").length;
+    const resolvedTotal = app.annotations.length - openTotal;
+    $("#anno-count-summary").textContent = `${openTotal} 待处理 · ${resolvedTotal} 已解决`;
+
+    if (!list.length) {
+      container.innerHTML = `<div class="anno-empty">暂无匹配的批注<br />在正文中直接<b>划词</b>或点击段落右上角 <b>+ 批注</b> 即可添加</div>`;
+      return;
+    }
+
+    container.innerHTML = list
+      .map((a) => {
+        const isResolved = a.status === "resolved";
+        const isActive = a.id === app.activeAnnoId;
+        const isOrphan = a.file === app.currentFile && app.orphanedIds.has(a.id);
+        const filePrefix = app.filterScope === "all" ? `${escapeHtml(a.file)} · ` : "";
+        return `
+          <div class="anno-card ${isResolved ? "resolved" : ""} ${isActive ? "active" : ""}" data-card-id="${escapeHtml(a.id)}">
+            <div class="anno-card-top">
+              <div class="anno-badges">
+                <span class="anno-tag">${escapeHtml(a.tag || "批注")}</span>
+                <span class="anno-loc">${filePrefix}${escapeHtml(a.block_id)}</span>
+                ${a.anchor_mode === "block" ? '<span class="mode-tag">整段</span>' : ""}
+                ${isOrphan ? '<span class="anno-orphan-badge" title="原句可能已修改，但批注已完整保留">原文已变动</span>' : ""}
+              </div>
+            </div>
+            ${a.quote ? `<div class="anno-quote">${escapeHtml(a.quote)}</div>` : ""}
+            <div class="anno-comment">${escapeHtml(a.comment)}</div>
+            <div class="anno-card-footer">
+              <span>${escapeHtml((a.updated_at || "").replace("T", " ").slice(5, 16))}</span>
+              <div class="anno-card-actions">
+                <button type="button" data-action="edit">编辑</button>
+                <button type="button" data-action="toggle">${isResolved ? "重开" : "已解决"}</button>
+                <button type="button" class="danger" data-action="delete">删除</button>
+              </div>
+            </div>
+          </div>
+        `;
+      })
+      .join("");
+
+    container.querySelectorAll(".anno-card").forEach((card) => {
+      const id = card.dataset.cardId;
+      card.addEventListener("click", () => focusAnnotation(id, true));
+
+      card.querySelectorAll("[data-action]").forEach((btn) => {
+        btn.addEventListener("click", async (e) => {
+          e.stopPropagation();
+          const anno = app.annotations.find((a) => a.id === id);
+          if (!anno) return;
+          const act = btn.dataset.action;
+          if (act === "edit") {
+            openComposerForEdit(anno, card.getBoundingClientRect());
+          } else if (act === "toggle") {
+            await toggleAnnotationStatus(anno);
+          } else if (act === "delete") {
+            await deleteAnnotation(anno);
+          }
+        });
+      });
+    });
+  }
+
+  async function toggleAnnotationStatus(anno) {
+    const nextStatus = anno.status === "resolved" ? "open" : "resolved";
+    try {
+      const res = await api(`/api/annotations/${encodeURIComponent(anno.id)}`, {
+        method: "PUT",
+        body: JSON.stringify({ status: nextStatus }),
+      });
+      const idx = app.annotations.findIndex((a) => a.id === anno.id);
+      if (idx !== -1) app.annotations[idx] = res.annotation;
+      app.state = res.state;
+      renderWorkspaceState();
+      applyAllHighlights();
+      renderAnnotationList();
+      showToast(nextStatus === "resolved" ? "已标为已解决" : "已重新打开");
+    } catch (err) {
+      showToast(`更新失败：${err.message}`, 3500);
+    }
+  }
+
+  async function deleteAnnotation(anno) {
+    if (!confirm("确定删除这条批注吗？")) return;
+    try {
+      const res = await api(`/api/annotations/${encodeURIComponent(anno.id)}`, { method: "DELETE" });
+      app.annotations = app.annotations.filter((a) => a.id !== anno.id);
+      if (app.activeAnnoId === anno.id) app.activeAnnoId = null;
+      app.state = res.state;
+      renderWorkspaceState();
+      applyAllHighlights();
+      renderAnnotationList();
+      showToast("批注已删除");
+    } catch (err) {
+      showToast(`删除失败：${err.message}`, 3500);
+    }
+  }
+
+  async function focusAnnotation(annoId, scrollToDoc = true) {
+    const anno = app.annotations.find((a) => a.id === annoId);
+    if (!anno) return;
+    app.activeAnnoId = annoId;
+
+    if (anno.file !== app.currentFile) {
+      await openDocument(anno.file, anno.block_id);
+    }
+
+    // Highlight active mark
+    $$("mark.anno-mark").forEach((m) => m.classList.toggle("active", m.dataset.annoId === annoId));
+
+    // Ensure right sidebar is open & card is visible
+    $("#right-sidebar").classList.remove("collapsed");
+    if (app.filterStatus === "open" && anno.status === "resolved") {
+      app.filterStatus = "all";
+      $("#filter-status").value = "all";
+    }
+    renderAnnotationList();
+
+    const card = document.querySelector(`.anno-card[data-card-id="${CSS.escape(annoId)}"]`);
+    if (card) card.scrollIntoView({ behavior: "smooth", block: "nearest" });
+
+    if (scrollToDoc) {
+      const mark = document.querySelector(`mark.anno-mark[data-anno-id="${CSS.escape(annoId)}"]`);
+      if (mark) {
+        mark.scrollIntoView({ behavior: "smooth", block: "center" });
+      } else {
+        scrollToBlock(anno.block_id);
+      }
+    }
+  }
+
+  function scrollToBlock(blockId) {
+    const el = document.querySelector(`[data-block-wrapper="${CSS.escape(blockId)}"]`);
+    if (!el) return;
+    el.scrollIntoView({ behavior: "smooth", block: "center" });
+    el.classList.add("block-flash");
+    setTimeout(() => el.classList.remove("block-flash"), 1400);
+  }
+
+  /* ---------- Search ---------- */
+
+  let searchTimer = null;
+  function handleSearchInput() {
+    const q = $("#search-input").value.trim();
+    const dropdown = $("#search-results");
+    clearTimeout(searchTimer);
+    if (!q) {
+      dropdown.classList.add("hidden");
+      return;
+    }
+    searchTimer = setTimeout(async () => {
+      try {
+        const res = await api(`/api/search?q=${encodeURIComponent(q)}`);
+        const items = res.results || [];
+        if (!items.length) {
+          dropdown.innerHTML = '<div class="search-item"><div class="search-item-snippet">未找到匹配内容</div></div>';
+        } else {
+          dropdown.innerHTML = items
+            .map(
+              (h) => `
+              <div class="search-item" data-file="${escapeHtml(h.file)}" data-block="${escapeHtml(h.block_id)}">
+                <div class="search-item-meta">${escapeHtml(h.title)} · ${escapeHtml(h.block_id)}</div>
+                <div class="search-item-snippet">${escapeHtml(h.snippet)}</div>
+              </div>
+            `
+            )
+            .join("");
+          dropdown.querySelectorAll(".search-item[data-file]").forEach((el) => {
+            el.addEventListener("click", () => {
+              dropdown.classList.add("hidden");
+              openDocument(el.dataset.file, el.dataset.block);
+            });
+          });
+        }
+        dropdown.classList.remove("hidden");
+      } catch {
+        dropdown.classList.add("hidden");
+      }
+    }, 220);
+  }
+
+  /* ---------- Export Modal ---------- */
+
+  async function refreshExportPreview() {
+    try {
+      const data = await api(`/api/export?status=${encodeURIComponent(app.exportStatus)}`);
+      $("#export-preview").value = data.markdown || "";
+    } catch (err) {
+      showToast(`导出预览失败：${err.message}`, 3500);
+    }
+  }
+
+  function openModal(id) {
+    $(`#${id}`).classList.remove("hidden");
+  }
+  function closeModal(id) {
+    $(`#${id}`).classList.add("hidden");
+  }
+
+  /* ---------- Event Binding ---------- */
+
+  function bindEvents() {
+    // Sidebar toggles
+    $("#btn-toggle-left").addEventListener("click", () => $("#left-sidebar").classList.toggle("collapsed"));
+    $("#btn-toggle-right").addEventListener("click", () => $("#right-sidebar").classList.toggle("collapsed"));
+
+    // Left tabs
+    $$(".sidebar-tab").forEach((tab) => {
+      tab.addEventListener("click", () => {
+        $$(".sidebar-tab").forEach((t) => t.classList.remove("active"));
+        tab.classList.add("active");
+        const which = tab.dataset.ltab;
+        $("#left-files-pane").classList.toggle("hidden", which !== "files");
+        $("#left-outline-pane").classList.toggle("hidden", which !== "outline");
+      });
+    });
+
+    // Bilingual view switcher
+    $$("#bilingual-controls button").forEach((btn) => {
+      btn.addEventListener("click", () => savePreferences({ bilingual_view: btn.dataset.biview }));
+    });
+
+    // Font, Width, Theme
+    $("#btn-font-dec").addEventListener("click", () => {
+      savePreferences({ font_size: Math.max(13, (app.prefs.font_size || 16) - 1) });
+    });
+    $("#btn-font-inc").addEventListener("click", () => {
+      savePreferences({ font_size: Math.min(22, (app.prefs.font_size || 16) + 1) });
+    });
+    $("#btn-width").addEventListener("click", () => {
+      const next = WIDTHS[(WIDTHS.indexOf(app.prefs.content_width || "medium") + 1) % WIDTHS.length];
+      savePreferences({ content_width: next });
+    });
+    $("#btn-theme").addEventListener("click", () => {
+      const next = THEMES[(THEMES.indexOf(app.prefs.theme || "paper") + 1) % THEMES.length];
+      savePreferences({ theme: next });
+    });
+
+    // Open project modal & pickers
+    $("#btn-open-project").addEventListener("click", () => {
+      $("#input-open-path").value = app.state?.source_path || "";
+      openModal("modal-open");
+    });
+    $("#btn-empty-open-modal").addEventListener("click", () => openModal("modal-open"));
+    $("#btn-empty-pick-dir").addEventListener("click", () => pickAndOpen("dir"));
+    $("#btn-empty-pick-file").addEventListener("click", () => pickAndOpen("file"));
+    $("#btn-modal-pick-dir").addEventListener("click", () => pickAndOpen("dir"));
+    $("#btn-modal-pick-file").addEventListener("click", () => pickAndOpen("file"));
+    $("#btn-open-path-go").addEventListener("click", () => {
+      const p = $("#input-open-path").value.trim();
+      if (p) {
+        closeModal("modal-open");
+        openProjectPath(p);
+      }
+    });
+    $("#input-open-path").addEventListener("keydown", (e) => {
+      if (e.key === "Enter") $("#btn-open-path-go").click();
+    });
+
+    // Right sidebar filters
+    $$("[data-scope]").forEach((btn) => {
+      btn.addEventListener("click", () => {
+        $$("[data-scope]").forEach((b) => b.classList.remove("active"));
+        btn.classList.add("active");
+        app.filterScope = btn.dataset.scope;
+        renderAnnotationList();
+      });
+    });
+    $("#filter-status").addEventListener("change", (e) => {
+      app.filterStatus = e.target.value;
+      renderAnnotationList();
+    });
+    $("#filter-tag").addEventListener("change", (e) => {
+      app.filterTag = e.target.value;
+      renderAnnotationList();
+    });
+
+    // Selection & Composer
+    document.addEventListener("mouseup", (e) => setTimeout(() => handleSelectionMouseUp(e), 10));
+    $("#selection-fab").addEventListener("mousedown", (e) => e.preventDefault());
+    $("#selection-fab").addEventListener("click", () => {
+      if (!app.pendingSelection) return;
+      const fabRect = $("#selection-fab").getBoundingClientRect();
+      openComposerForNew(app.pendingSelection, fabRect);
+    });
+
+    $$("#composer-tags .tag-pill").forEach((pill) => {
+      pill.addEventListener("click", () => setComposerTag(pill.dataset.tag));
+    });
+    $("#btn-composer-cancel").addEventListener("click", hideSelectionUI);
+    $("#btn-composer-save").addEventListener("click", saveComposer);
+    $("#composer-textarea").addEventListener("keydown", (e) => {
+      if ((e.ctrlKey || e.metaKey) && e.key === "Enter") {
+        e.preventDefault();
+        saveComposer();
+      } else if (e.key === "Escape") {
+        hideSelectionUI();
+      }
+    });
+
+    // Search
+    $("#search-input").addEventListener("input", handleSearchInput);
+    document.addEventListener("click", (e) => {
+      if (!e.target.closest(".search-box")) {
+        $("#search-results").classList.add("hidden");
+      }
+    });
+
+    // Export modal
+    $("#btn-export").addEventListener("click", () => {
+      if (!app.state?.opened) {
+        showToast("请先打开文档");
+        return;
+      }
+      openModal("modal-export");
+      refreshExportPreview();
+    });
+    $$("#export-status-group button").forEach((btn) => {
+      btn.addEventListener("click", () => {
+        $$("#export-status-group button").forEach((b) => b.classList.remove("active"));
+        btn.classList.add("active");
+        app.exportStatus = btn.dataset.estatus;
+        refreshExportPreview();
+      });
+    });
+    $("#btn-export-copy").addEventListener("click", async () => {
+      const txt = $("#export-preview").value;
+      try {
+        await navigator.clipboard.writeText(txt);
+        showToast("已复制到剪贴板");
+      } catch {
+        $("#export-preview").select();
+        document.execCommand("copy");
+        showToast("已复制到剪贴板");
+      }
+    });
+    $("#btn-export-save-disk").addEventListener("click", async () => {
+      try {
+        const res = await api("/api/export/save", {
+          method: "POST",
+          body: JSON.stringify({ status: app.exportStatus }),
+        });
+        showToast(`已保存：${res.saved_path}`, 3200);
+      } catch (err) {
+        showToast(`保存失败：${err.message}`, 3500);
+      }
+    });
+    $("#btn-export-download").addEventListener("click", () => {
+      window.location.href = `/api/export?status=${encodeURIComponent(app.exportStatus)}&download=1`;
+    });
+
+    // Close modals
+    $$(".modal-close").forEach((btn) => {
+      btn.addEventListener("click", () => closeModal(btn.dataset.close));
+    });
+    $$(".modal-backdrop").forEach((backdrop) => {
+      backdrop.addEventListener("click", (e) => {
+        if (e.target === backdrop) backdrop.classList.add("hidden");
+      });
+    });
+
+    // Global Escape
+    document.addEventListener("keydown", (e) => {
+      if (e.key === "Escape") {
+        hideSelectionUI();
+        closeModal("modal-open");
+        closeModal("modal-export");
+      }
+    });
+  }
+
+  /* ---------- Init ---------- */
+  bindEvents();
+  loadInitialState();
+})();
