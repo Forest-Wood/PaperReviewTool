@@ -4,6 +4,7 @@
 
   const THEMES = ["paper", "light", "dark"];
   const WIDTHS = ["narrow", "medium", "wide"];
+  const DEFAULT_TAGS = ["润色", "逻辑", "核对引用", "术语", "补充", "删减", "其他"];
 
   const app = {
     state: null,
@@ -14,9 +15,11 @@
     activeAnnoId: null,
     filterScope: "current", // current | all
     filterStatus: "open",   // open | all | resolved
-    filterTag: "all",
+    filterTag: "",
     exportStatus: "open",
-    pendingSelection: null, // {file, block_id, lang, anchor_mode, quote, prefix, suffix, start_offset, end_offset}
+    candidate: null, // Selection awaiting confirmation at the floating button
+    pendingSelection: null, // New or explicitly replaced anchor, never a recovered legacy quote
+    reselecting: false,
     editingAnnoId: null,
     selectedTag: "润色",
     prefs: {
@@ -401,6 +404,7 @@
         }
         app.state = res.state;
         app.annotations = res.annotations;
+        hideSelectionUI();
         app.activeAnnoId = null;
         renderWorkspaceState();
         applyAllHighlights();
@@ -419,6 +423,10 @@
   /* ---------- Document Rendering ---------- */
 
   async function openDocument(relFile, targetBlockId = null) {
+    if (app.reselecting) {
+      showToast("请先完成或取消重选");
+      return;
+    }
     try {
       hideSelectionUI();
       const doc = await api(`/api/document?file=${encodeURIComponent(relFile)}`);
@@ -571,7 +579,7 @@
         const blockId = btn.dataset.blockAnnotate;
         const lang = btn.dataset.blockLang || "text";
         const rect = btn.getBoundingClientRect();
-        openComposerForNew(
+        chooseAnchor(
           {
             file: app.currentFile,
             block_id: blockId,
@@ -755,7 +763,8 @@
 
     // Apply highlights per container
     for (const [key, list] of byContainer.entries()) {
-      const [blockId, lang] = key.split("__");
+      const split = key.lastIndexOf("__");
+      const blockId = key.slice(0, split), lang = key.slice(split + 2);
       const container = document.querySelector(
         `.annotatable-body[data-block-id="${CSS.escape(blockId)}"][data-lang="${CSS.escape(lang)}"]`
       );
@@ -789,6 +798,7 @@
     $$("mark.anno-mark").forEach((mark) => {
       mark.addEventListener("click", (e) => {
         e.stopPropagation();
+        if (app.reselecting || !window.getSelection()?.isCollapsed) return;
         focusAnnotation(mark.dataset.annoId, false);
       });
     });
@@ -815,7 +825,8 @@
   function handleSelectionMouseUp(e) {
     // Ignore selections inside popover, modals, or sidebars
     if (
-      e.target.closest("#composer-popover") ||
+      !$("#composer-popover").classList.contains("hidden") ||
+      e.target.closest("#composer-popover, #reselect-bar") ||
       e.target.closest("#selection-fab") ||
       e.target.closest(".modal-backdrop") ||
       e.target.closest(".sidebar")
@@ -846,7 +857,7 @@
       return;
     }
 
-    app.pendingSelection = {
+    app.candidate = {
       file: app.currentFile,
       block_id: startBody.dataset.blockId,
       lang: startBody.dataset.lang || "text",
@@ -856,10 +867,12 @@
 
     const rect = range.getBoundingClientRect();
     const fab = $("#selection-fab");
+    fab.textContent = app.reselecting ? "使用此选区" : "✎ 添加批注";
     fab.classList.remove("hidden");
     const fabW = fab.offsetWidth || 100;
     const left = Math.min(window.innerWidth - fabW - 12, Math.max(12, rect.left + rect.width / 2 - fabW / 2));
-    const top = Math.max(60, rect.top - 40);
+    const bottom = app.reselecting ? $("#reselect-bar").getBoundingClientRect().top : window.innerHeight;
+    const top = Math.max(60, Math.min(rect.top - 40, bottom - fab.offsetHeight - 8));
     fab.style.left = `${left}px`;
     fab.style.top = `${top}px`;
   }
@@ -867,17 +880,41 @@
   function hideSelectionUI() {
     $("#selection-fab").classList.add("hidden");
     $("#composer-popover").classList.add("hidden");
+    setReselecting(false);
+    app.candidate = null;
     app.pendingSelection = null;
     app.editingAnnoId = null;
   }
 
   /* ---------- Composer Popover ---------- */
 
-  function setComposerTag(tag) {
-    app.selectedTag = tag || "润色";
+  function projectTags() {
+    return new Set([...DEFAULT_TAGS, ...app.annotations.map(a => a.tag).filter(Boolean)]);
+  }
+
+  function updateTagButtons() {
+    const tag = $("#custom-tag").value.trim() || app.selectedTag;
     $$("#composer-tags .tag-pill").forEach((p) => {
-      p.classList.toggle("active", p.dataset.tag === app.selectedTag);
+      const active = p.dataset.tag === tag;
+      p.classList.toggle("active", active);
+      p.setAttribute("aria-pressed", String(active));
     });
+  }
+
+  function renderComposerTags(tag) {
+    $("#custom-tag").value = "";
+    app.selectedTag = tag || DEFAULT_TAGS[0];
+    const pills = $("#composer-tags");
+    pills.replaceChildren();
+    for (const name of projectTags()) {
+      const pill = document.createElement("button");
+      pill.type = "button";
+      pill.className = "tag-pill";
+      pill.dataset.tag = name;
+      pill.textContent = name;
+      pills.append(pill);
+    }
+    updateTagButtons();
   }
 
   function positionPopover(anchorRect) {
@@ -896,51 +933,68 @@
     pop.style.top = `${top}px`;
   }
 
-  function openComposerForNew(anchorData, anchorRect) {
+  function showComposer(anchor, rect) {
+    setReselecting(false);
     $("#selection-fab").classList.add("hidden");
-    app.editingAnnoId = null;
-    app.pendingSelection = anchorData;
-
-    $("#composer-title").textContent = anchorData.anchor_mode === "block" ? "添加整段批注" : "添加划词批注";
-    $("#composer-anchor-meta").textContent = `${anchorData.block_id} · ${anchorData.lang}`;
-
-    const qEl = $("#composer-quote");
-    if (anchorData.quote) {
-      qEl.textContent = anchorData.quote;
-      qEl.classList.remove("hidden");
-    } else {
-      qEl.classList.add("hidden");
-    }
-
-    setComposerTag("润色");
-    $("#composer-textarea").value = "";
-    positionPopover(anchorRect);
+    app.candidate = null;
+    const block = anchor.anchor_mode === "block";
+    $("#composer-title").textContent = app.editingAnnoId ? "编辑批注" : block ? "添加整段批注" : "添加划词批注";
+    $("#composer-anchor-meta").textContent = `${anchor.block_id} · ${anchor.lang}`;
+    $("#composer-quote").textContent = block ? "整段批注" : anchor.recoveredQuote || anchor.quote;
+    $("#btn-reselect").disabled = anchor.file !== app.currentFile;
+    positionPopover(rect);
+    $("#composer-tags .active")?.scrollIntoView({ block: "nearest" });
     $("#composer-textarea").focus();
   }
 
-  function openComposerForEdit(anno, anchorRect) {
-    $("#selection-fab").classList.add("hidden");
+  function chooseAnchor(anchor, rect) {
+    if (!app.reselecting) {
+      app.editingAnnoId = null;
+      renderComposerTags(app.filterTag);
+      $("#composer-textarea").value = "";
+    }
+    app.pendingSelection = anchor;
+    showComposer(anchor, rect);
+  }
+
+  async function openComposerForEdit(anno, rect) {
+    if (anno.file !== app.currentFile) {
+      await openDocument(anno.file);
+    }
     app.editingAnnoId = anno.id;
     app.pendingSelection = null;
-
-    $("#composer-title").textContent = "编辑批注";
-    $("#composer-anchor-meta").textContent = `${anno.block_id} · ${anno.lang}`;
-    const qEl = $("#composer-quote");
-    if (anno.quote) {
-      qEl.textContent = anno.recoveredQuote || anno.quote;
-      qEl.classList.remove("hidden");
-    } else {
-      qEl.classList.add("hidden");
-    }
-
-    setComposerTag(anno.tag || "润色");
+    renderComposerTags(anno.tag);
     $("#composer-textarea").value = anno.comment || "";
-    positionPopover(anchorRect);
-    $("#composer-textarea").focus();
+    showComposer(anno, rect);
+  }
+
+  function setReselecting(active) {
+    app.reselecting = active;
+    $("#reselect-bar").classList.toggle("hidden", !active);
+    // Keep the draft intact while the reader is being used to choose its target.
+    $("#right-sidebar").inert = active;
+    $("#btn-open-project").disabled = active;
+  }
+
+  function startReselection() {
+    const anchor = app.pendingSelection || app.annotations.find(a => a.id === app.editingAnnoId);
+    if (!anchor || anchor.file !== app.currentFile) return;
+    setReselecting(true);
+    window.getSelection()?.removeAllRanges();
+    $("#composer-popover").classList.add("hidden");
+    scrollToBlock(anchor.block_id);
+  }
+
+  function cancelReselection() {
+    const anchor = app.pendingSelection || app.annotations.find(a => a.id === app.editingAnnoId);
+    window.getSelection()?.removeAllRanges();
+    if (anchor) showComposer(anchor);
+    else hideSelectionUI();
   }
 
   async function saveComposer() {
     const comment = $("#composer-textarea").value.trim();
+    const tag = $("#custom-tag").value.trim() || app.selectedTag;
     if (!comment) {
       showToast("请输入批注内容");
       $("#composer-textarea").focus();
@@ -951,7 +1005,7 @@
       if (app.editingAnnoId) {
         const res = await api(`/api/annotations/${encodeURIComponent(app.editingAnnoId)}`, {
           method: "PUT",
-          body: JSON.stringify({ comment, tag: app.selectedTag }),
+          body: JSON.stringify({ ...app.pendingSelection, comment, tag }),
         });
         const idx = app.annotations.findIndex((a) => a.id === app.editingAnnoId);
         if (idx !== -1) app.annotations[idx] = res.annotation;
@@ -964,17 +1018,18 @@
           body: JSON.stringify({
             ...app.pendingSelection,
             comment,
-            tag: app.selectedTag,
+            tag,
           }),
         });
         app.annotations.push(res.annotation);
         app.state = res.state;
         app.activeAnnoId = res.annotation.id;
-        window.getSelection()?.removeAllRanges();
         showToast("批注已保存");
       }
 
+      window.getSelection()?.removeAllRanges();
       hideSelectionUI();
+      if (app.filterTag && app.filterTag !== tag) app.filterTag = "";
       renderWorkspaceState();
       applyAllHighlights();
       renderAnnotationList();
@@ -1000,7 +1055,17 @@
     if (app.filterStatus !== "all") {
       list = list.filter((a) => a.status === app.filterStatus);
     }
-    if (app.filterTag !== "all") {
+    const counts = new Map();
+    for (const { tag } of list) counts.set(tag, (counts.get(tag) || 0) + 1);
+    const filter = $("#filter-tag");
+    const tags = projectTags();
+    if (!tags.has(app.filterTag)) app.filterTag = "";
+    filter.replaceChildren(new Option(`全部标签 (${list.length})`, ""));
+    for (const tag of tags) {
+      filter.add(new Option(`${tag} (${counts.get(tag) || 0})`, tag));
+    }
+    filter.value = app.filterTag;
+    if (app.filterTag) {
       list = list.filter((a) => a.tag === app.filterTag);
     }
 
@@ -1033,7 +1098,7 @@
           <div class="anno-card ${isResolved ? "resolved" : ""} ${isActive ? "active" : ""}" data-card-id="${escapeHtml(a.id)}">
             <div class="anno-card-top">
               <div class="anno-badges">
-                <span class="anno-tag">${escapeHtml(a.tag || "批注")}</span>
+                <span class="anno-tag" data-tag="${escapeHtml(a.tag || "")}">${escapeHtml(a.tag || "批注")}</span>
                 <span class="anno-loc">${filePrefix}${escapeHtml(a.block_id)}</span>
                 ${a.anchor_mode === "block" ? '<span class="mode-tag">整段</span>' : ""}
                 ${isOrphan ? '<span class="anno-orphan-badge" title="原句可能已修改，但批注已完整保留">原文已变动</span>' : ""}
@@ -1125,7 +1190,8 @@
 
     // Ensure right sidebar is open & card is visible
     $("#right-sidebar").classList.remove("collapsed");
-    if (app.filterStatus === "open" && anno.status === "resolved") {
+    if (app.filterTag !== anno.tag) app.filterTag = "";
+    if (app.filterStatus !== "all" && app.filterStatus !== anno.status) {
       app.filterStatus = "all";
       $("#filter-status").value = "all";
     }
@@ -1334,22 +1400,27 @@
     document.addEventListener("mouseup", (e) => setTimeout(() => handleSelectionMouseUp(e), 10));
     $("#selection-fab").addEventListener("mousedown", (e) => e.preventDefault());
     $("#selection-fab").addEventListener("click", () => {
-      if (!app.pendingSelection) return;
+      if (!app.candidate) return;
       const fabRect = $("#selection-fab").getBoundingClientRect();
-      openComposerForNew(app.pendingSelection, fabRect);
+      chooseAnchor(app.candidate, fabRect);
     });
 
-    $$("#composer-tags .tag-pill").forEach((pill) => {
-      pill.addEventListener("click", () => setComposerTag(pill.dataset.tag));
+    $("#btn-reselect").addEventListener("click", startReselection);
+    $("#btn-reselect-cancel").addEventListener("click", cancelReselection);
+    $("#custom-tag").addEventListener("input", updateTagButtons);
+    $("#composer-tags").addEventListener("click", (e) => {
+      const pill = e.target.closest(".tag-pill");
+      if (!pill) return;
+      app.selectedTag = pill.dataset.tag;
+      $("#custom-tag").value = "";
+      updateTagButtons();
     });
     $("#btn-composer-cancel").addEventListener("click", hideSelectionUI);
     $("#btn-composer-save").addEventListener("click", saveComposer);
-    $("#composer-textarea").addEventListener("keydown", (e) => {
-      if ((e.ctrlKey || e.metaKey) && e.key === "Enter") {
+    $("#composer-popover").addEventListener("keydown", (e) => {
+      if (!e.isComposing && (e.ctrlKey || e.metaKey) && e.key === "Enter") {
         e.preventDefault();
         saveComposer();
-      } else if (e.key === "Escape") {
-        hideSelectionUI();
       }
     });
 
@@ -1420,8 +1491,9 @@
 
     // Global Escape
     document.addEventListener("keydown", (e) => {
-      if (e.key === "Escape") {
-        hideSelectionUI();
+      if (e.key === "Escape" && !e.isComposing) {
+        if (app.reselecting) cancelReselection();
+        else hideSelectionUI();
         closeModal("modal-open");
         closeModal("modal-export");
       }

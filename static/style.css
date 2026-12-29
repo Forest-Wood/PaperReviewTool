@@ -736,6 +736,7 @@ mark.anno-mark mark.anno-mark { padding: 0; }
   font-size: 11.5px;
   padding: 0 6px;
 }
+#filter-tag { flex: 1; min-width: 96px; max-width: 100%; text-overflow: ellipsis; }
 
 .anno-empty {
   text-align: center;
@@ -772,14 +773,30 @@ mark.anno-mark mark.anno-mark { padding: 0; }
   gap: 6px;
   margin-bottom: 6px;
 }
-.anno-badges { display: flex; gap: 4px; align-items: center; flex-wrap: wrap; }
+.anno-badges { display: flex; gap: 4px; align-items: center; flex-wrap: wrap; overflow-wrap: anywhere; }
+.anno-tag, .tag-pill { --tag-color: #13756d; }
+[data-tag="润色"] { --tag-color: var(--accent); }
+[data-tag="逻辑"] { --tag-color: #7945ac; }
+[data-tag="核对引用"] { --tag-color: #93530e; }
+[data-tag="术语"] { --tag-color: #95537a; }
+[data-tag="补充"] { --tag-color: #35703e; }
+[data-tag="删减"] { --tag-color: #ac4135; }
+[data-tag="其他"] { --tag-color: var(--text-muted); }
+html[data-theme="dark"] :is(.anno-tag, .tag-pill) { --tag-color: #85dbcc; }
+html[data-theme="dark"] [data-tag="润色"] { --tag-color: #57a3f8; }
+html[data-theme="dark"] [data-tag="逻辑"] { --tag-color: #bf9ae8; }
+html[data-theme="dark"] [data-tag="核对引用"] { --tag-color: #e0b97f; }
+html[data-theme="dark"] [data-tag="术语"] { --tag-color: #f2a3dc; }
+html[data-theme="dark"] [data-tag="补充"] { --tag-color: #86cf86; }
+html[data-theme="dark"] [data-tag="删减"] { --tag-color: #ef8773; }
+html[data-theme="dark"] [data-tag="其他"] { --tag-color: var(--text-main); }
 .anno-tag {
   font-size: 11px;
   font-weight: 600;
   padding: 1px 6px;
   border-radius: 4px;
-  background: var(--accent-soft);
-  color: var(--accent);
+  background: color-mix(in srgb, var(--tag-color) 13%, transparent);
+  color: var(--tag-color);
 }
 .anno-loc {
   font-family: var(--font-mono);
@@ -860,11 +877,29 @@ mark.anno-mark mark.anno-mark { padding: 0; }
 }
 .selection-fab:hover { filter: brightness(1.08); }
 
+.reselect-bar {
+  position: fixed;
+  z-index: 65;
+  bottom: 16px;
+  left: 50%;
+  transform: translateX(-50%);
+  display: flex;
+  align-items: center;
+  gap: 12px;
+  padding: 8px 12px;
+  font-size: 13px;
+  background: var(--bg-card);
+  border: 1px solid var(--accent);
+  border-radius: var(--radius);
+  box-shadow: var(--shadow);
+}
 .composer-popover {
   position: fixed;
   z-index: 70;
-  width: 370px;
+  width: 388px;
   max-width: calc(100vw - 24px);
+  max-height: calc(100vh - 76px);
+  overflow-y: auto;
   background: var(--bg-card);
   border: 1px solid var(--border);
   border-radius: var(--radius);
@@ -879,14 +914,18 @@ mark.anno-mark mark.anno-mark { padding: 0; }
   font-size: 13px;
   font-weight: 700;
 }
-.composer-meta { font-family: var(--font-mono); font-size: 11px; color: var(--text-faint); font-weight: 400; }
+.composer-meta { font-family: var(--font-mono); font-size: 11px; color: var(--text-faint); font-weight: 400; overflow-wrap: anywhere; }
+.composer-source { display: flex; align-items: center; gap: 8px; margin-bottom: 10px; }
+#btn-reselect { color: var(--accent); }
+#btn-reselect:disabled { opacity: .5; cursor: default; }
 .composer-quote {
+  flex: 1;
+  overflow-wrap: anywhere;
   font-size: 12px;
   color: var(--text-muted);
   background: var(--bg-surface);
   border-left: 3px solid var(--mark-open-border);
   padding: 5px 8px;
-  margin-bottom: 9px;
   max-height: 70px;
   overflow-y: auto;
   line-height: 1.45;
@@ -894,24 +933,49 @@ mark.anno-mark mark.anno-mark { padding: 0; }
 .tag-pills {
   display: flex;
   flex-wrap: wrap;
+  max-height: 88px;
+  overflow-y: auto;
   gap: 5px;
   margin-bottom: 9px;
 }
 .tag-pill {
   border: 1px solid var(--border);
   background: var(--bg-surface);
-  color: var(--text-muted);
-  font-size: 11.5px;
-  padding: 2px 8px;
+  color: var(--tag-color);
+  overflow-wrap: anywhere;
+  font-size: 12px;
+  line-height: 18px;
+  padding: 3px 7px;
   border-radius: 99px;
   cursor: pointer;
 }
+.tag-pill:hover, .tag-pill.active {
+  background: color-mix(in srgb, var(--tag-color) 13%, transparent);
+  border-color: var(--tag-color);
+}
 .tag-pill.active {
-  background: var(--accent);
-  border-color: var(--accent);
-  color: var(--accent-text);
+  box-shadow: inset 0 0 0 1px var(--tag-color);
   font-weight: 600;
 }
+.custom-tag {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  margin-bottom: 10px;
+  font-size: 12px;
+  color: var(--text-muted);
+}
+#custom-tag {
+  flex: 1;
+  min-width: 0;
+  padding: 5px 8px;
+  border-radius: var(--radius-sm);
+  border: 1px solid var(--border);
+  background: var(--bg-surface);
+  color: var(--text-main);
+  font: inherit;
+}
+#custom-tag:focus, #custom-tag:not(:placeholder-shown) { border-color: var(--accent); }
 #composer-textarea {
   width: 100%;
   border: 1px solid var(--border);
@@ -1045,6 +1109,7 @@ mark.anno-mark mark.anno-mark { padding: 0; }
 
 /* Toast */
 .toast {
+  pointer-events: none;
   position: fixed;
   bottom: 20px;
   left: 50%;
