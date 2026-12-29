@@ -172,9 +172,10 @@
     $("#reader-container").style.width = app.prefs.content_width + "%";
 
     $$("#bilingual-controls button").forEach((btn) => {
-      btn.classList.toggle("active", btn.dataset.biview === (app.prefs.bilingual_view || "both"));
+      const active = btn.dataset.biview === app.prefs.bilingual_view;
+      btn.classList.toggle("active", active);
+      btn.setAttribute("aria-pressed", String(active));
     });
-    updateBilingualVisibility();
   }
 
   async function savePreferences(partial) {
@@ -190,10 +191,21 @@
     }
   }
 
+  function setCardView(card, view) {
+    if (!card) return;
+    const panes = card.querySelectorAll(":scope > .lang-pane");
+    if (panes.length < 2) return;
+    if (view !== "en" && view !== "zh") view = "both";
+    panes.forEach(pane => pane.classList.toggle("hidden", view !== "both" && pane.dataset.lang !== view));
+    card.querySelectorAll(".block-view button").forEach(btn => {
+      const active = btn.dataset.blockView === view;
+      btn.classList.toggle("active", active);
+      btn.setAttribute("aria-pressed", String(active));
+    });
+  }
+
   function updateBilingualVisibility() {
-    const view = app.prefs.bilingual_view || "both";
-    $$(".lang-pane[data-lang='en']").forEach((el) => el.classList.toggle("hidden", view === "zh"));
-    $$(".lang-pane[data-lang='zh']").forEach((el) => el.classList.toggle("hidden", view === "en"));
+    $$("#doc-article > .bilingual-card").forEach(card => setCardView(card, app.prefs.bilingual_view));
   }
 
   /* ---------- State & Workspace Loading ---------- */
@@ -521,8 +533,22 @@
             blk.heading && blk.index > 1
               ? `<h2 class="block-section-heading">${escapeHtml(blk.heading)}</h2>`
               : "";
-          const enHtml = renderMarkdownWithMath(blk.en_md);
-          const zhHtml = renderMarkdownWithMath(blk.zh_md);
+          const viewControls = blk.en_md && blk.zh_md
+            ? `<div class="segmented block-view" role="group" aria-label="第 ${blk.index} 节显示语言">
+                 <button type="button" data-block-view="both" title="本节中英对照">对照</button>
+                 <button type="button" data-block-view="en" title="本节仅显示英文">英文</button>
+                 <button type="button" data-block-view="zh" title="本节仅显示中文">中文</button>
+               </div>`
+            : "";
+          const panes = ["en", "zh"].map(lang => {
+            const md = blk[lang + "_md"];
+            if (!md) return "";
+            const label = lang === "en" ? `English · ${String(blk.index).padStart(2, "0")}` : "中文";
+            return `<div class="lang-pane" data-lang="${lang}">
+                      <div class="lang-label">${label}</div>
+                      <div class="annotatable-body" data-block-id="${escapeHtml(blk.block_id)}" data-lang="${lang}">${renderMarkdownWithMath(md)}</div>
+                    </div>`;
+          }).join("");
           const latexHtml = blk.raw_latex
             ? `<details class="latex-details">
                  <summary>查看原始 LaTeX</summary>
@@ -534,6 +560,7 @@
             ${headingHtml}
             <section class="bilingual-card" data-block-wrapper="${escapeHtml(blk.block_id)}">
               <div class="block-meta-bar">
+                ${viewControls}
                 <span class="block-id-chip">${escapeHtml(blk.block_id)}</span>
                 <div class="block-actions">
                   <span class="block-anno-slot" data-anno-slot="${escapeHtml(blk.block_id)}"></span>
@@ -542,18 +569,7 @@
                   </button>
                 </div>
               </div>
-              <div class="lang-pane" data-lang="en">
-                <div class="lang-label">English · ${String(blk.index).padStart(2, "0")}</div>
-                <div class="annotatable-body" data-block-id="${escapeHtml(blk.block_id)}" data-lang="en">${enHtml}</div>
-              </div>
-              ${
-                blk.zh_md
-                  ? `<div class="lang-pane" data-lang="zh">
-                       <div class="lang-label">中文</div>
-                       <div class="annotatable-body" data-block-id="${escapeHtml(blk.block_id)}" data-lang="zh">${zhHtml}</div>
-                     </div>`
-                  : ""
-              }
+              ${panes}
               ${latexHtml}
             </section>
           `;
@@ -1252,6 +1268,8 @@
     if (scrollToDoc) {
       const mark = document.querySelector(`mark.anno-mark[data-anno-id="${CSS.escape(annoId)}"]`);
       if (mark) {
+        const hiddenPane = mark.closest(".lang-pane.hidden");
+        if (hiddenPane) setCardView(hiddenPane.closest(".bilingual-card"), hiddenPane.dataset.lang);
         mark.scrollIntoView({ behavior: "smooth", block: "center" });
       } else {
         scrollToBlock(anno.block_id);
@@ -1385,9 +1403,16 @@
       });
     });
 
-    // Bilingual view switcher
+    // Only an explicit global language choice resets individual card views.
     $$("#bilingual-controls button").forEach((btn) => {
-      btn.addEventListener("click", () => savePreferences({ bilingual_view: btn.dataset.biview }));
+      btn.addEventListener("click", () => {
+        savePreferences({ bilingual_view: btn.dataset.biview });
+        updateBilingualVisibility();
+      });
+    });
+    $("#doc-article").addEventListener("click", (e) => {
+      const button = e.target.closest(".block-view button[data-block-view]");
+      if (button) setCardView(button.closest(".bilingual-card"), button.dataset.blockView);
     });
 
     // Font, Width, Theme
