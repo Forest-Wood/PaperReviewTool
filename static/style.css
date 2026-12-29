@@ -58,29 +58,53 @@ html[data-theme="light"] {
   --shadow: 0 8px 28px rgba(15, 23, 42, 0.12);
 }
 
-/* Theme: Dark */
+/* VS Code 2026 Dark — editor, sidebar, widget and selection colors */
 html[data-theme="dark"] {
-  --bg-app: #14171c;
-  --bg-surface: #1b2028;
-  --bg-card: #212731;
-  --bg-hover: #28303d;
-  --bg-active: #303b4d;
-  --bg-code: #161b22;
-  --border: #2e3744;
-  --border-soft: #252d39;
-  --text-main: #e4e9f0;
-  --text-muted: #9aa7b8;
-  --text-faint: #6e7b8b;
-  --accent: #60a5fa;
-  --accent-soft: rgba(96, 165, 250, 0.16);
-  --accent-text: #0f172a;
-  --mark-open-bg: rgba(234, 179, 8, 0.28);
-  --mark-open-border: #eab308;
-  --mark-resolved-bg: rgba(74, 222, 128, 0.14);
-  --mark-resolved-border: #4ade80;
-  --mark-active-bg: rgba(249, 115, 22, 0.36);
+  color-scheme: dark;
+  --bg-app: #121314;
+  --bg-surface: #191a1b;
+  --bg-card: #202122;
+  --bg-hover: #ffffff14;
+  --bg-active: #ffffff22;
+  --bg-code: #242526;
+  --border: #2a2b2c;
+  --border-soft: #242526;
+  --text-main: #bfbfbf;
+  --text-muted: #8c8c8c;
+  --text-faint: #858889;
+  --accent: #48a0c7;
+  --accent-soft: #3994bc26;
+  --accent-text: #fff;
+  --mark-open-bg: #488fae26;
+  --mark-open-border: #3994bc;
+  --mark-resolved-bg: #347d3926;
+  --mark-resolved-border: #72c892;
+  --mark-active-bg: #488fae46;
   --shadow: 0 10px 32px rgba(0, 0, 0, 0.45);
+  scrollbar-color: #a8a9aa85 var(--bg-app);
 }
+html[data-theme="dark"] .sidebar-body { scrollbar-color: #a8a9aa85 var(--bg-surface); }
+html[data-theme="dark"] ::selection { background: #276782dd; }
+html[data-theme="dark"] :is(.bilingual-card, .annotatable-body) {
+  --text-main: #bbbebf;
+  color: var(--text-main);
+}
+html[data-theme="dark"] .bilingual-card { background: var(--bg-app); }
+html[data-theme="dark"] :is(.primary-btn, .selection-fab, .brand-mark) {
+  background: #297aa0;
+  border-color: #297aa0;
+}
+html[data-theme="dark"] :is(.primary-btn, .selection-fab):hover { background: #2b7da3; filter: none; }
+html[data-theme="dark"] .mini-badge { background: #307e9f; }
+html[data-theme="dark"] .file-item.active { background: var(--bg-active); }
+html[data-theme="dark"] .file-item.active .file-item-title { color: #ededed; }
+html[data-theme="dark"] :is(.mini-select, .search-box input, #composer-textarea) {
+  background: var(--bg-surface);
+  border-color: #333536;
+}
+html[data-theme="dark"] :is(.search-box input, #composer-textarea):focus { border-color: #3994bcb3; }
+html[data-theme="dark"] .anno-orphan-badge,
+html[data-theme="dark"] .anno-card-actions .danger:hover { color: #f48771; }
 
 * { box-sizing: border-box; }
 
