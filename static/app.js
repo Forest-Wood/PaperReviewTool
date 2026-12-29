@@ -3,7 +3,6 @@
   "use strict";
 
   const THEMES = ["paper", "light", "dark"];
-  const WIDTHS = ["narrow", "medium", "wide"];
   const DEFAULT_TAGS = ["润色", "逻辑", "核对引用", "术语", "补充", "删减", "其他"];
 
   const app = {
@@ -26,7 +25,7 @@
       theme: "paper",
       font_size: 16,
       bilingual_view: "both",
-      content_width: "medium",
+      content_width: 100,
     },
   };
 
@@ -116,12 +115,61 @@
 
   /* ---------- Preferences ---------- */
 
+  function initialWidthPercent(saved) {
+    if (Number.isInteger(saved) && saved >= 1 && saved <= 100) return saved;
+    // Before applying preferences the container fills the available reading area.
+    const legacyMax = { narrow: 720, medium: 880, wide: 1120 }[saved];
+    const available = $("#reader-container").clientWidth;
+    if (!Number.isFinite(legacyMax) || !available) return 100;
+    return Math.min(100, Math.max(1, Math.round(100 * legacyMax / available)));
+  }
+
+  function bindWidthControl() {
+    const input = $("#reader-width");
+    const button = $("#btn-width");
+    const presets = [25, 50, 75, 100];
+    let edited = false;
+    // When jumping straight from typing to a preset, save only the final width.
+    button.addEventListener("mousedown", (e) => {
+      if (document.activeElement === input) e.preventDefault();
+    });
+    button.addEventListener("click", () => {
+      const current = input.validity.valid ? input.valueAsNumber : app.prefs.content_width;
+      const next = presets.find(width => width > current) ?? presets[0];
+      edited = false;
+      button.focus();
+      savePreferences({ content_width: next });
+    });
+    input.addEventListener("focus", () => input.select());
+    input.addEventListener("input", () => {
+      edited = true;
+      if (input.validity.valid) $("#reader-container").style.width = input.valueAsNumber + "%";
+    });
+    input.addEventListener("keydown", (e) => {
+      if (e.isComposing || !["Enter", "Escape"].includes(e.key)) return;
+      e.preventDefault();
+      e.stopPropagation();
+      if (e.key === "Escape") edited = false;
+      input.blur();
+    });
+    input.addEventListener("blur", () => {
+      if (edited && input.validity.valid) {
+        // Even re-entering the displayed value can replace an old pixel preset.
+        savePreferences({ content_width: input.valueAsNumber });
+      } else {
+        if (edited) showToast("阅读宽度请输入 1 到 100 之间的整数");
+        input.value = app.prefs.content_width;
+        $("#reader-container").style.width = app.prefs.content_width + "%";
+      }
+      edited = false;
+    });
+  }
+
   function applyPreferences() {
     document.documentElement.setAttribute("data-theme", app.prefs.theme || "paper");
     document.documentElement.style.setProperty("--reader-font-size", `${app.prefs.font_size || 16}px`);
-    const rc = $("#reader-container");
-    rc.classList.remove("width-narrow", "width-medium", "width-wide");
-    rc.classList.add(`width-${app.prefs.content_width || "medium"}`);
+    $("#reader-width").value = app.prefs.content_width;
+    $("#reader-container").style.width = app.prefs.content_width + "%";
 
     $$("#bilingual-controls button").forEach((btn) => {
       btn.classList.toggle("active", btn.dataset.biview === (app.prefs.bilingual_view || "both"));
@@ -137,8 +185,8 @@
         method: "POST",
         body: JSON.stringify(partial),
       });
-    } catch {
-      // Non-fatal
+    } catch (err) {
+      showToast(`本次调整已生效，偏好保存失败：${err.message}`);
     }
   }
 
@@ -157,6 +205,7 @@
       if (state.preferences) {
         app.prefs = { ...app.prefs, ...state.preferences };
       }
+      app.prefs.content_width = initialWidthPercent(app.prefs.content_width);
       applyPreferences();
       renderWorkspaceState();
 
@@ -1348,10 +1397,7 @@
     $("#btn-font-inc").addEventListener("click", () => {
       savePreferences({ font_size: Math.min(22, (app.prefs.font_size || 16) + 1) });
     });
-    $("#btn-width").addEventListener("click", () => {
-      const next = WIDTHS[(WIDTHS.indexOf(app.prefs.content_width || "medium") + 1) % WIDTHS.length];
-      savePreferences({ content_width: next });
-    });
+    bindWidthControl();
     $("#btn-theme").addEventListener("click", () => {
       const next = THEMES[(THEMES.indexOf(app.prefs.theme || "paper") + 1) % THEMES.length];
       savePreferences({ theme: next });

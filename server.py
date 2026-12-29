@@ -35,7 +35,7 @@ DEFAULT_PREFS = {
     "theme": "paper",
     "font_size": 16,
     "bilingual_view": "both",
-    "content_width": "medium",
+    "content_width": 100,
 }
 
 mimetypes.add_type("font/woff2", ".woff2")
@@ -99,6 +99,10 @@ class WorkspaceManager:
 
     def update_preferences(self, partial: dict[str, Any]) -> dict[str, Any]:
         with self.lock:
+            if "content_width" in partial:
+                width = partial["content_width"]
+                if type(width) is not int or not 1 <= width <= 100:
+                    raise ValueError("阅读宽度必须为 1 到 100 之间的整数")
             prefs = dict(self.config.get("preferences", DEFAULT_PREFS))
             for k in ("theme", "font_size", "bilingual_view", "content_width"):
                 if k in partial:
