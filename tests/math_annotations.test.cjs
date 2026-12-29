@@ -2,12 +2,10 @@
 // Run from the repository root with: node --test tests/math_annotations.test.cjs
 const { test } = require("node:test");
 const assert = require("node:assert/strict");
-const { spawn } = require("node:child_process");
-const { once } = require("node:events");
 const fs = require("node:fs");
 const path = require("node:path");
 const os = require("node:os");
-const { chromium } = require("playwright-core");
+const { openReader, selectContent } = require("./reader.cjs");
 
 test("formula selections, overlapping highlights and read-only legacy export", async t => {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), "reader-math-"));
@@ -26,23 +24,7 @@ test("formula selections, overlapping highlights and read-only legacy export", a
   ] });
   fs.writeFileSync(file, legacy);
 
-  // Keep all preferences and test data out of the user's workspace.
-  const server = spawn("python", ["-B", "-c", `
-import server, sys
-from pathlib import Path
-server.CONFIG_FILE = Path(sys.argv[1]) / "config.json"
-manager = server.WorkspaceManager(sys.argv[1])
-httpd = server.ThreadingHTTPServer(("127.0.0.1", 0), server.make_handler(manager))
-print(httpd.server_port, flush=True)
-httpd.serve_forever()
-`, dir], { windowsHide: true, stdio: ["ignore", "pipe", "inherit"] });
-  t.after(() => server.kill());
-  const [port] = await once(server.stdout, "data");
-  const browser = await chromium.launch({ channel: "chrome" });
-  t.after(() => browser.close());
-  const page = await browser.newPage();
-  page.setDefaultTimeout(5000);
-  await page.goto("http://127.0.0.1:" + port.toString().trim());
+  const page = await openReader(t, dir);
   const p = page.locator(".annotatable-body p").first();
   await p.waitFor();
 
@@ -57,18 +39,21 @@ httpd.serve_forever()
   await page.waitForSelector("mark mark .katex");
   assert.equal(await page.locator(".anno-orphan-badge").count(), 0);
   assert.equal(fs.readFileSync(file, "utf8"), legacy);
+  // A comment-only edit must not write the reconstructed TeX into the legacy quote.
+  await page.click('[data-card-id="one"] [data-action="edit"]');
+  assert.equal(await page.textContent("#composer-quote"), "$1+2<4$");
+  await page.fill("#composer-textarea", "revised");
+  await page.click("#btn-composer-save");
+  await page.waitForSelector("#composer-popover.hidden", { state: "attached" });
+  const edited = JSON.parse(fs.readFileSync(file, "utf8")).annotations[0];
+  assert.equal(edited.comment, "revised");
+  assert.equal(edited.quote, "1+2<4");
+  assert.equal(edited.start_offset, null);
   await page.click('[data-file="a.md"]');
   await page.waitForSelector(".katex-display");
 
   async function annotate(locator, expected) {
-    await locator.evaluate(el => {
-      const range = document.createRange();
-      range.selectNodeContents(el);
-      const sel = window.getSelection();
-      sel.removeAllRanges();
-      sel.addRange(range);
-      el.dispatchEvent(new MouseEvent("mouseup", { bubbles: true }));
-    });
+    await selectContent(locator);
     await page.click("#selection-fab");
     assert.equal(await page.textContent("#composer-quote"), expected);
     await page.fill("#composer-textarea", "test");

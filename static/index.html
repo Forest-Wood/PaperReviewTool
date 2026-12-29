@@ -24,7 +24,7 @@
     </div>
 
     <div class="topbar-center">
-      <div id="bilingual-controls" class="segmented hidden" title="双语显示模式">
+      <div id="bilingual-controls" class="segmented hidden" role="group" aria-label="全文显示语言" title="统一切换所有小节的显示语言">
         <button data-biview="both" class="active">中英对照</button>
         <button data-biview="en">仅英文</button>
         <button data-biview="zh">仅中文</button>
@@ -40,7 +40,17 @@
         <button id="btn-font-dec" class="icon-btn" title="缩小字号">A-</button>
         <button id="btn-font-inc" class="icon-btn" title="增大字号">A+</button>
       </div>
-      <button id="btn-width" class="icon-btn" title="切换阅读宽度">⇔</button>
+      <div class="width-control">
+        <button id="btn-width" type="button" aria-label="切换阅读宽度" title="循环切换阅读宽度（25%、50%、75%、100%）">
+          <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+            <path d="M2 5v14M22 5v14M6 12h12M9 9l-3 3 3 3M15 9l3 3-3 3"/>
+          </svg>
+        </button>
+        <label title="输入阅读宽度（1% 到 100%）">
+          <input id="reader-width" type="number" min="1" max="100" step="1" value="100" required aria-label="阅读宽度百分比" />
+          <span aria-hidden="true">%</span>
+        </label>
+      </div>
       <button id="btn-theme" class="icon-btn" title="切换主题（纸色 / 浅色 / 深色）">◐</button>
       <button id="btn-export" class="primary-btn" title="导出批注修改清单">导出清单</button>
       <button id="btn-toggle-right" class="icon-btn" title="折叠/展开右侧批注栏">
@@ -70,7 +80,7 @@
 
     <!-- Center Reading Canvas -->
     <main id="reader-scroll" class="reader-pane">
-      <div id="reader-container" class="reader-container width-medium">
+      <div id="reader-container" class="reader-container">
         <div id="empty-state" class="empty-state">
           <div class="empty-icon">📖</div>
           <h2>离线 Markdown 阅读与划词批注</h2>
@@ -111,14 +121,7 @@
             <option value="resolved">已解决</option>
           </select>
           <select id="filter-tag" class="mini-select" title="按标签筛选">
-            <option value="all">全部标签</option>
-            <option value="润色">润色</option>
-            <option value="逻辑">逻辑</option>
-            <option value="核对引用">核对引用</option>
-            <option value="术语">术语</option>
-            <option value="删减">删减</option>
-            <option value="补充">补充</option>
-            <option value="其他">其他</option>
+            <option value="">全部标签</option>
           </select>
         </div>
       </div>
@@ -128,6 +131,10 @@
 
   <!-- Floating Selection Trigger Button -->
   <button id="selection-fab" class="selection-fab hidden" type="button">✎ 添加批注</button>
+  <div id="reselect-bar" class="reselect-bar hidden" role="status">
+    在同一段内划词，或点击段落批注按钮选取整段
+    <button id="btn-reselect-cancel" type="button" class="secondary-btn small">取消重选</button>
+  </div>
 
   <!-- Floating Annotation Composer -->
   <div id="composer-popover" class="composer-popover hidden" role="dialog" aria-label="添加或编辑批注">
@@ -135,16 +142,14 @@
       <span id="composer-title">添加划词批注</span>
       <span id="composer-anchor-meta" class="composer-meta"></span>
     </div>
-    <div id="composer-quote" class="composer-quote hidden"></div>
-    <div class="tag-pills" id="composer-tags">
-      <button type="button" class="tag-pill active" data-tag="润色">润色</button>
-      <button type="button" class="tag-pill" data-tag="逻辑">逻辑</button>
-      <button type="button" class="tag-pill" data-tag="核对引用">核对引用</button>
-      <button type="button" class="tag-pill" data-tag="术语">术语</button>
-      <button type="button" class="tag-pill" data-tag="补充">补充</button>
-      <button type="button" class="tag-pill" data-tag="删减">删减</button>
-      <button type="button" class="tag-pill" data-tag="其他">其他</button>
+    <div class="composer-source">
+      <div id="composer-quote" class="composer-quote"></div>
+      <button id="btn-reselect" type="button" class="secondary-btn small">重新选取</button>
     </div>
+    <div class="tag-pills" id="composer-tags" role="group" aria-label="批注标签"></div>
+    <label class="custom-tag">自定义标签
+      <input id="custom-tag" maxlength="24" placeholder="输入新标签，保存后可复用" autocomplete="off" />
+    </label>
     <textarea id="composer-textarea" rows="4" placeholder="输入批注或修改建议…（Ctrl+Enter 保存，Esc 取消）"></textarea>
     <div class="composer-actions">
       <button id="btn-composer-cancel" type="button" class="secondary-btn small">取消</button>

@@ -35,7 +35,7 @@ DEFAULT_PREFS = {
     "theme": "paper",
     "font_size": 16,
     "bilingual_view": "both",
-    "content_width": "medium",
+    "content_width": 100,
 }
 
 mimetypes.add_type("font/woff2", ".woff2")
@@ -99,6 +99,10 @@ class WorkspaceManager:
 
     def update_preferences(self, partial: dict[str, Any]) -> dict[str, Any]:
         with self.lock:
+            if "content_width" in partial:
+                width = partial["content_width"]
+                if type(width) is not int or not 1 <= width <= 100:
+                    raise ValueError("阅读宽度必须为 1 到 100 之间的整数")
             prefs = dict(self.config.get("preferences", DEFAULT_PREFS))
             for k in ("theme", "font_size", "bilingual_view", "content_width"):
                 if k in partial:
@@ -352,17 +356,54 @@ class WorkspaceManager:
             self._write_annotations_doc(doc)
             return item
 
+    def _replace_anchor(self, item: dict[str, Any], payload: dict[str, Any]) -> None:
+        if payload.get("file", item["file"]) != item["file"]:
+            raise ValueError("只能在原文档内重新选取")
+        doc = self.get_document(item["file"])
+        block_id = payload.get("block_id")
+        block = next((b for b in doc["blocks"] if b["block_id"] == block_id), None)
+        if block is None:
+            raise ValueError("找不到选取的段落，请刷新文档后重试")
+
+        mode, lang = payload.get("anchor_mode"), payload.get("lang")
+        if mode not in ("selection", "block"):
+            raise ValueError("选取方式无效")
+        languages = ("text",)
+        if doc["mode"] == "bilingual":
+            languages = ("en", "zh") if block.get("zh_md") else ("en",)
+            if mode == "block":
+                languages = ("both",)
+        if lang not in languages:
+            raise ValueError("选取的语言与段落不匹配")
+
+        if mode == "block":
+            item.update(quote="", prefix="", suffix="", start_offset=None, end_offset=None)
+        else:
+            quote, prefix, suffix = (payload.get(k) for k in ("quote", "prefix", "suffix"))
+            start, end = payload.get("start_offset"), payload.get("end_offset")
+            # Browser Range offsets count UTF-16 code units, including surrogate pairs.
+            if (not all(isinstance(s, str) for s in (quote, prefix, suffix)) or not quote.strip()
+                    or type(start) is not int or type(end) is not int or start < 0
+                    or end - start != len(quote.encode("utf-16-le")) // 2):
+                raise ValueError("选区或上下文不完整，请重新选取")
+            item.update(quote=quote, prefix=prefix, suffix=suffix, start_offset=start, end_offset=end)
+        item.update(block_id=block_id, lang=lang, anchor_mode=mode)
+
     def update_annotation(self, anno_id: str, payload: dict[str, Any]) -> dict[str, Any]:
         with self.lock:
             doc = self._read_annotations_doc()
             for item in doc["annotations"]:
                 if item.get("id") == anno_id:
-                    for key in ("comment", "tag", "status", "quote", "prefix", "suffix", "start_offset", "end_offset"):
+                    if any(key in payload for key in ("block_id", "lang", "anchor_mode")):
+                        self._replace_anchor(item, payload)
+                    else:
+                        # Older clients can still update quote fields within the same anchor.
+                        for key in ("quote", "prefix", "suffix", "start_offset", "end_offset"):
+                            if key in payload:
+                                item[key] = payload[key]
+                    for key in ("comment", "tag", "status"):
                         if key in payload:
-                            val = payload[key]
-                            if key in ("comment", "tag", "status"):
-                                val = str(val).strip()
-                            item[key] = val
+                            item[key] = str(payload[key]).strip()
                     if item.get("status") not in ("open", "resolved"):
                         item["status"] = "open"
                     item["updated_at"] = now_iso()
